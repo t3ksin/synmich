@@ -65,6 +65,7 @@ def match_existing_asset(
     filename: str,
     capture_epoch: Optional[float],
     owner_name: Optional[str] = None,
+    folder_path: Optional[str] = None,
 ) -> Optional[str]:
     """Find an Immich asset already holding this Synology photo.
 
@@ -87,6 +88,11 @@ def match_existing_asset(
     If multiple external-library assets still qualify (same filename and
     capture date in more than one external library), prefer the one whose
     originalPath contains the current Synology user's name as a path segment.
+
+    `folder_path` is the item's Synology folder (e.g. `/PhotoLibrary/2026/05`).
+    When given, a candidate whose originalPath ends with that folder plus the
+    filename identifies the exact copy, even when capture dates don't help
+    (same shot stored twice with differing or timezone-less EXIF times).
     """
     candidates = index.get(filename.lower())
     if not candidates:
@@ -109,6 +115,28 @@ def match_existing_asset(
 
     if len(norm) == 1:
         return norm[0][0]
+
+    if folder_path:
+        def norm_path(path: str) -> str:
+            return "/" + "/".join(p for p in re.split(r"[\\/]+", path) if p)
+
+        suffix = norm_path(f"{folder_path}/{filename}")
+        by_path = [
+            c
+            for c in norm
+            if c[3] and norm_path(str(c[3])).lower().endswith(suffix.lower())
+        ]
+        if len(by_path) > 1:
+            # Names differing only in case can live side by side in one
+            # folder; the exact spelling then picks the right file.
+            exact = [c for c in by_path if norm_path(str(c[3])).endswith(suffix)]
+            if exact:
+                by_path = exact
+        if len(by_path) == 1:
+            return by_path[0][0]
+        by_path_ext = [c for c in by_path if c[2] is not None]
+        if len(by_path_ext) == 1:
+            return by_path_ext[0][0]
 
     # If exactly one external-library asset has this exact filename, prefer it
     # even when video metadata timestamps disagree. Some cameras/containers
@@ -417,6 +445,10 @@ class Migrator:
             Tuple[str, str], List[Tuple[str, Optional[str], Optional[str]]]
         ] = {}
         self._fallback_lock = threading.Lock()
+        # Synology folder_id -> folder path, used to tell apart same-named
+        # copies of a photo in external-library mode.
+        self._folder_cache: Dict[Tuple[int, bool], Optional[str]] = {}
+        self._folder_lock = threading.Lock()
 
         # Filters
         filters = config.get("filters", {})
@@ -590,6 +622,27 @@ class Migrator:
             self._fallback_cache[key] = candidates
         return candidates
 
+    def _folder_path(
+        self, syno: SynologyClient, item: Dict[str, Any]
+    ) -> Optional[str]:
+        """Resolve (and cache) the Synology folder path of an item."""
+        folder_id = item.get("folder_id")
+        if folder_id is None:
+            return None
+        team = item.get("owner_user_id") == 0
+        key = (int(folder_id), team)
+        with self._folder_lock:
+            if key in self._folder_cache:
+                return self._folder_cache[key]
+        try:
+            path = syno.get_folder_path(int(folder_id), team=team)
+        except Exception as e:
+            log.debug("Folder lookup failed for %s: %s", folder_id, e)
+            path = None
+        with self._folder_lock:
+            self._folder_cache[key] = path
+        return path
+
     def _upload_asset(self, uploader: UserSession, filepath: Path, **kwargs):
         started = time.perf_counter()
         try:
@@ -672,6 +725,25 @@ class Migrator:
                         capture,
                         owner_name=uploader.name,
                     )
+            if existing_id is None:
+                # Several same-named copies and the capture date can't tell
+                # them apart: use the item's Synology folder path instead.
+                candidates = list(index.get(filename.lower()) or [])
+                for c in self._lookup_by_filename(uploader, filename):
+                    if all(c[0] != x[0] for x in candidates):
+                        candidates.append(c)
+                if len(candidates) > 1:
+                    folder = self._folder_path(
+                        (source or uploader).syno, item
+                    )
+                    if folder:
+                        existing_id = match_existing_asset(
+                            {filename.lower(): candidates},
+                            filename,
+                            capture,
+                            owner_name=uploader.name,
+                            folder_path=folder,
+                        )
             if existing_id:
                 self.checkpoint.mark_linked(
                     uploader.name, syno_id, existing_id

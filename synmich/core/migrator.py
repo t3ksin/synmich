@@ -69,8 +69,9 @@ def match_existing_asset(
     """Find an Immich asset already holding this Synology photo.
 
     `index` is ImmichClient.build_filename_index() output:
-    {filename.lower(): [(asset_id, dateTimeOriginal, libraryId, originalPath), ...]}.
-    Plain 2- and 3-tuples from older indexes/tests are also accepted.
+    {filename.lower(): [(asset_id, dateTimeOriginal, libraryId, originalPath,
+    localDateTime), ...]}.
+    Plain 2-, 3- and 4-tuples from older indexes/tests are also accepted.
 
     A single same-named asset is taken as the match (filename is the strong
     key — e.g. nino's `2025-09-18_12-54-48_IMG_6054.HEIC` prefix is unique).
@@ -93,12 +94,15 @@ def match_existing_asset(
 
     # Normalise to (asset_id, dateTimeOriginal, library_id, original_path).
     # library_id is None for upload-library assets and set for external ones.
+    # The optional 5th element is Immich's `localDateTime` (wall-clock time
+    # at the capture location, serialised with a `Z` suffix).
     norm = [
         (
             c[0],
             c[1] if len(c) > 1 else None,
             c[2] if len(c) > 2 else None,
             c[3] if len(c) > 3 else None,
+            c[4] if len(c) > 4 else None,
         )
         for c in candidates
     ]
@@ -129,11 +133,20 @@ def match_existing_asset(
     # prefer external assets. If date proximity ties, prefer the external path
     # that belongs to the current Synology user.
     qualifying = []  # (is_upload_copy, date_diff, not_owner_path, asset_id)
-    for aid, dto, lib, path in norm:
-        ep = _iso_to_epoch(dto)
-        if ep is None:
+    for aid, dto, lib, path, local_dt in norm:
+        # Synology Photos reports `time` as the local wall-clock time at the
+        # capture location encoded as if it were UTC, while Immich's
+        # dateTimeOriginal is true UTC. Compare against both dateTimeOriginal
+        # and Immich's localDateTime (same "local as UTC" convention) so
+        # photos taken outside UTC aren't off by their timezone offset.
+        diffs = [
+            abs(ep - capture_epoch)
+            for ep in (_iso_to_epoch(dto), _iso_to_epoch(local_dt))
+            if ep is not None
+        ]
+        if not diffs:
             continue
-        diff = abs(ep - capture_epoch)
+        diff = min(diffs)
         if diff <= _DATE_MATCH_TOLERANCE_S:
             qualifying.append(
                 (lib is None, diff, not owner_path_match(path), aid)

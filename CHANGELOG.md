@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **External-library mode: photos taken outside UTC not linked.** Synology
+  Photos reports an item's `time` as the local wall-clock time at the capture
+  location encoded as if it were UTC, while Immich's `dateTimeOriginal` is true
+  UTC. When a filename was not unique (e.g. `IMG_1234.JPG` across several
+  phones/years), the capture-date check was off by the timezone offset (2h in
+  CEST, 9h in Japan) and failed with "No confident external match". The matcher
+  now also compares against Immich's `localDateTime`, which uses the same
+  convention as Synology.
+
 ## [2.4.1] - 2026-11-17
 
 ### Fixed

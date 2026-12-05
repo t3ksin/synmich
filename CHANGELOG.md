@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-05
+
 ### Fixed
 
 - **External-library mode: photos taken outside UTC not linked.** Synology

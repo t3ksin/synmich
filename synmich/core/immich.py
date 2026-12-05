@@ -508,11 +508,11 @@ class ImmichClient:
 
     def build_filename_index(
         self, page_size: int = 1000
-    ) -> Dict[str, List[Tuple[str, Optional[str], Optional[str], Optional[str]]]]:
+    ) -> Dict[str, List[Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]]]:
         """Index existing Immich assets by filename for external-library mode.
 
         Returns
-        {originalFileName.lower(): [(asset_id, dateTimeOriginal, libraryId, originalPath), …]}
+        {originalFileName.lower(): [(asset_id, dateTimeOriginal, libraryId, originalPath, localDateTime), …]}
         covering every asset this key can see (external libraries included).
         Multiple entries per name are kept so the caller can disambiguate by
         capture date when a filename isn't unique, and `libraryId` lets it
@@ -521,7 +521,7 @@ class ImmichClient:
         in more than one Immich external library.
         """
         index: Dict[
-            str, List[Tuple[str, Optional[str], Optional[str], Optional[str]]]
+            str, List[Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]]
         ] = {}
         for a in self.iter_assets(page_size=page_size):
             name = a.get("originalFileName")
@@ -530,13 +530,19 @@ class ImmichClient:
                 continue
             dto = (a.get("exifInfo") or {}).get("dateTimeOriginal")
             index.setdefault(name.lower(), []).append(
-                (aid, dto, a.get("libraryId"), a.get("originalPath"))
+                (
+                    aid,
+                    dto,
+                    a.get("libraryId"),
+                    a.get("originalPath"),
+                    a.get("localDateTime"),
+                )
             )
         return index
 
     def find_assets_by_filename(
         self, filename: str, page_size: int = 250
-    ) -> List[Tuple[str, Optional[str], Optional[str], Optional[str]]]:
+    ) -> List[Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]]:
         """Exact-name lookup for a single filename (external-library fallback).
 
         build_filename_index() paginates the *whole* library with
@@ -550,13 +556,13 @@ class ImmichClient:
 
         Immich treats `originalFileName` as a substring `ILIKE`, so we
         re-filter the results down to an exact (case-insensitive) name match.
-        Returns [(asset_id, dateTimeOriginal, libraryId, originalPath), ...].
+        Returns [(asset_id, dateTimeOriginal, libraryId, originalPath, localDateTime), ...].
         """
         if not filename:
             return []
         target = filename.lower()
         results: List[
-            Tuple[str, Optional[str], Optional[str], Optional[str]]
+            Tuple[str, Optional[str], Optional[str], Optional[str], Optional[str]]
         ] = []
         page = 1
         while True:
@@ -590,7 +596,13 @@ class ImmichClient:
                     "dateTimeOriginal"
                 )
                 results.append(
-                    (aid, dto, it.get("libraryId"), it.get("originalPath"))
+                    (
+                        aid,
+                        dto,
+                        it.get("libraryId"),
+                        it.get("originalPath"),
+                        it.get("localDateTime"),
+                    )
                 )
             nxt = assets.get("nextPage")
             if not nxt:

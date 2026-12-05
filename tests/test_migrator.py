@@ -509,3 +509,26 @@ def test_eta_and_rate_reset_when_starting_another_album():
         assert stats.elapsed_seconds() == 3600.0
         assert stats.eta_seconds() == 9.0
         assert stats.rate_per_minute() == 600.0
+
+
+def test_external_mode_links_same_named_copy_by_synology_folder(tmp_path):
+    syno = MagicMock()
+    syno.get_folder_path.return_value = "/PhotoLibrary/2026/05"
+    mig = _migrator(tmp_path, syno)
+    mig.external_library_mode = True
+    candidates = [
+        ("lib-copy", "2026-05-22T14:59:08+00:00", "lib",
+         "/mnt/syno/u/PhotoLibrary/2026/05/38-26-062.jpg", "2026-05-22T14:59:08.000Z"),
+        ("req-copy", "2026-05-22T12:59:08+00:00", "lib",
+         "/mnt/syno/u/PhotoRequest/Reportage/38-26-062.jpg", "2026-05-22T12:59:08.000Z"),
+    ]
+    mig._asset_index["cyrille"] = {"38-26-062.jpg": candidates}
+    uploader = mig.sessions[0]
+    uploader.immich.find_assets_by_filename.return_value = candidates
+    uploader.syno = syno
+    item = {"id": 264264, "filename": "38-26-062.jpg", "type": "photo",
+            "time": 1779469148, "folder_id": 6380, "owner_user_id": 2}
+    assert mig._process_one_asset(item, tmp_path, uploader)[0] == "lib-copy"
+    assert mig.stats.linked == 1
+    syno.get_folder_path.assert_called_once_with(6380, team=False)
+    uploader.immich.upload_asset.assert_not_called()

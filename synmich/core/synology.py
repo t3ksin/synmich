@@ -550,6 +550,21 @@ class SynologyClient:
         )
         return data.get("count", 0)
 
+    def get_folder_path(self, folder_id: int, team: bool = False) -> Optional[str]:
+        """Return a folder's path (e.g. `/PhotoLibrary/2026/05`).
+
+        `team=True` resolves a Shared Space folder via SYNO.FotoTeam.*.
+        """
+        api = "SYNO.FotoTeam.Browse.Folder" if team else "SYNO.Foto.Browse.Folder"
+        data = self._api_json(
+            api,
+            "get",
+            str(self._best_version(api, 2)),
+            {"id": folder_id},
+        )
+        name = (data.get("folder") or {}).get("name")
+        return name or None
+
     def count_shared_space_items(self) -> int:
         """Count items in Shared Space."""
         data = self._api_json(

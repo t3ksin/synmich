@@ -462,3 +462,40 @@ def test_error_117_item_fallback_is_bounded(tmp_path):
         factory.return_value.get.return_value = error
         assert client.download({"id": 42, "filename": "video.MOV"}, tmp_path) is None
         assert factory.return_value.get.call_count == 2
+
+
+def test_retry_delay_uses_exponential_backoff_for_502_and_honors_retry_after():
+    client = SynologyClient("http://nas:5000", retry_backoff_s=3)
+    with patch("synmich.core.synology.random.uniform", return_value=0.5):
+        assert client._retry_delay(1, status_code=502) == 3.5
+        assert client._retry_delay(2, status_code=502) == 6.5
+        assert client._retry_delay(3, status_code=503) == 12.5
+        assert client._retry_delay(4, status_code=504) == 24.5
+        assert client._retry_delay(10, status_code=502) == 60.5
+    assert client._retry_delay(1, status_code=429, retry_after="12") == 12.0
+    assert client._retry_delay(1, status_code=503, retry_after="120") == 60.0
+    assert client._retry_delay(2, status_code=500) == 6.0
+    assert SynologyClient("http://nas:5000", retry_backoff_s=0)._retry_delay(2, status_code=502) == 0.0
+
+
+def test_download_retries_http_502_with_exponential_backoff(tmp_path):
+    import requests as req
+
+    client = SynologyClient("http://nas:5000", max_retries=3, retry_backoff_s=3)
+    client.sid = "sid"
+    client.session = MagicMock()
+    client.session.cookies = req.cookies.RequestsCookieJar()
+
+    bad = MagicMock(status_code=502, headers={})
+    ok = MagicMock(status_code=200, headers={"Content-Type": "image/jpeg"})
+    ok.iter_content.return_value = [b"JPEG"]
+
+    with patch("synmich.core.synology.requests.Session") as factory:
+        with patch("synmich.core.synology.random.uniform", return_value=0.0):
+            with patch("synmich.core.synology.time.sleep") as sleep:
+                factory.return_value.get.side_effect = [bad, bad, ok]
+                path = client.download({"id": 7, "filename": "a.jpg"}, tmp_path)
+
+    assert path is not None
+    assert path.read_bytes() == b"JPEG"
+    assert [call.args[0] for call in sleep.call_args_list] == [3.0, 6.0]

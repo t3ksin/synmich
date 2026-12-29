@@ -532,3 +532,160 @@ def test_external_mode_links_same_named_copy_by_synology_folder(tmp_path):
     assert mig.stats.linked == 1
     syno.get_folder_path.assert_called_once_with(6380, team=False)
     uploader.immich.upload_asset.assert_not_called()
+
+
+def test_timeline_with_failure_is_not_marked_done_and_retries_only_failed(tmp_path):
+    syno = MagicMock()
+    mig = _migrator(tmp_path, syno)
+    mig.work_dir = tmp_path
+    uploader = mig.sessions[0]
+    ok_file = tmp_path / "ok.jpg"
+    ok_file.write_bytes(b"ok")
+    retry_file = tmp_path / "retry.jpg"
+    retry_file.write_bytes(b"retry")
+    items = [
+        {"id": 1, "filename": "ok.jpg", "type": "photo", "owner_user_id": 1},
+        {"id": 2, "filename": "retry.jpg", "type": "photo", "owner_user_id": 1},
+    ]
+    syno.list_items.return_value = items
+    syno.download.side_effect = [ok_file, None]
+    uploader.immich.upload_asset.return_value = ("imm-1", False, None)
+
+    mig.run_timeline()
+
+    assert mig.checkpoint.is_timeline_done("cyrille") is False
+    assert mig.checkpoint.is_uploaded("cyrille", "1") == "imm-1"
+    assert mig.checkpoint.has_failed_items(["2"], user="cyrille") is True
+
+    # Second run retries only item 2 and marks timeline done.
+    syno.download.reset_mock()
+    syno.download.side_effect = [retry_file]
+    uploader.immich.upload_asset.return_value = ("imm-2", False, None)
+
+    mig.run_timeline()
+
+    syno.download.assert_called_once()
+    assert syno.download.call_args.args[0]["id"] == 2
+    assert mig.checkpoint.is_timeline_done("cyrille") is True
+    assert mig.checkpoint.is_uploaded("cyrille", "2") == "imm-2"
+    assert mig.checkpoint.has_failed_items(user="cyrille") is False
+
+
+def test_previously_completed_timeline_reopens_when_failed_items_exist(tmp_path):
+    syno = MagicMock()
+    mig = _migrator(tmp_path, syno)
+    mig.work_dir = tmp_path
+    uploader = mig.sessions[0]
+    retry_file = tmp_path / "retry.jpg"
+    retry_file.write_bytes(b"retry")
+    syno.list_items.return_value = [
+        {"id": 1, "filename": "ok.jpg", "type": "photo", "owner_user_id": 1},
+        {"id": 2, "filename": "retry.jpg", "type": "photo", "owner_user_id": 1},
+    ]
+    syno.download.return_value = retry_file
+    uploader.immich.upload_asset.return_value = ("imm-2", False, None)
+
+    # Simulate a v2.4.2 checkpoint that marked timeline done despite a failure.
+    mig.checkpoint.mark_uploaded("cyrille", "1", "imm-1")
+    mig.checkpoint.mark_failed("cyrille", "2", "download_failed")
+    mig.checkpoint.mark_timeline_done("cyrille")
+
+    mig.run_timeline()
+
+    syno.download.assert_called_once()
+    assert syno.download.call_args.args[0]["id"] == 2
+    assert mig.checkpoint.is_uploaded("cyrille", "2") == "imm-2"
+    assert mig.checkpoint.is_timeline_done("cyrille") is True
+    assert mig.checkpoint.has_failed_items(user="cyrille") is False
+
+    # Subsequent run skips immediately without listing items again.
+    syno.list_items.reset_mock()
+    mig.run_timeline()
+    syno.list_items.assert_not_called()
+
+
+def test_shared_space_with_failure_is_not_marked_done_and_reopens_old_checkpoint(tmp_path):
+    syno = MagicMock()
+    mig = _migrator(tmp_path, syno)
+    mig.work_dir = tmp_path
+    mig.include_shared_space = True
+    uploader = mig.sessions[0]
+    retry_file = tmp_path / "team.jpg"
+    retry_file.write_bytes(b"team")
+    items = [
+        {"id": 90, "filename": "team.jpg", "type": "photo", "owner_user_id": 0},
+    ]
+    syno.list_shared_space_items.return_value = items
+    syno.download.return_value = None
+
+    mig.run_shared_space()
+
+    assert mig.checkpoint.is_shared_space_done() is False
+    assert mig.checkpoint.has_failed_items(["90"]) is True
+
+    # Simulate a v2.4.2 checkpoint where shared_space_done was already True.
+    mig.checkpoint.mark_shared_space_done()
+    syno.download.return_value = retry_file
+    uploader.immich.upload_asset.return_value = ("imm-90", False, None)
+
+    mig.run_shared_space()
+
+    assert mig.checkpoint.is_shared_space_done() is True
+    assert mig.checkpoint.is_uploaded("cyrille", "90") == "imm-90"
+    assert mig.checkpoint.has_failed_items() is False
+
+    # Subsequent run skips without listing shared space again.
+    syno.list_shared_space_items.reset_mock()
+    mig.run_shared_space()
+    syno.list_shared_space_items.assert_not_called()
+
+
+def test_duplicate_upload_is_logged(tmp_path, caplog):
+    import logging
+
+    syno = MagicMock()
+    photo = tmp_path / "dup.jpg"
+    photo.write_bytes(b"jpeg")
+    syno.download.return_value = photo
+    mig = _migrator(tmp_path, syno)
+    uploader = mig.sessions[0]
+    uploader.immich.upload_asset.return_value = ("imm-dup", True, None)
+
+    with caplog.at_level(logging.INFO, logger="synmich"):
+        asset_id, _ = mig._process_one_asset(
+            {"id": 77, "filename": "dup.jpg", "type": "photo"}, tmp_path, uploader
+        )
+
+    assert asset_id == "imm-dup"
+    assert mig.stats.duplicate == 1
+    assert any(
+        "Duplicate (already in Immich): dup.jpg" in rec.message and "imm-dup" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_completed_timeline_not_reopened_by_another_users_failure(tmp_path):
+    syno_a = MagicMock()
+    syno_b = MagicMock()
+    mig = _migrator(tmp_path, syno_a)
+    bob = UserSession("bob", syno_b, MagicMock(), 2, "immich-2")
+    mig.sessions.append(bob)
+    mig.sessions_by_name["bob"] = bob
+    mig.syno_id_to_session[2] = bob
+
+    mig.checkpoint.mark_timeline_done("cyrille")
+    mig.checkpoint.mark_timeline_done("bob")
+    mig.checkpoint.mark_failed("bob", "55", "http_502")
+    syno_b.list_items.return_value = [
+        {"id": 55, "filename": "b.jpg", "type": "photo", "owner_user_id": 2}
+    ]
+    photo = tmp_path / "b.jpg"
+    photo.write_bytes(b"jpeg")
+    syno_b.download.return_value = photo
+    bob.immich.upload_asset.return_value = ("imm-55", False, None)
+
+    mig.run_timeline()
+
+    syno_a.list_items.assert_not_called()
+    syno_b.list_items.assert_called_once()
+    assert mig.checkpoint.is_uploaded("bob", "55") == "imm-55"

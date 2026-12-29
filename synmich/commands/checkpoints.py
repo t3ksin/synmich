@@ -89,9 +89,10 @@ def cmd_checkpoints_show(args) -> int:
         for user, n in summary["items_per_user"].items():
             console.print(f"    [bold]{user}:[/] {n:,} items")
 
-    if summary["failed"] > 0:
-        console.print(f"\n  [bold {COLOR_ERROR}]Failed items per user:[/]")
-        for user, failures in cp.data.get("failed_items", {}).items():
+    unresolved = cp.unresolved_failed_items()
+    if unresolved:
+        console.print(f"\n  [bold {COLOR_ERROR}]Unresolved failed items per user:[/]")
+        for user, failures in unresolved.items():
             console.print(f"    [bold]{user}:[/] {len(failures)} failed")
             for syno_id, err in list(failures.items())[:5]:
                 muted(f"      {syno_id}: {err[:80]}")

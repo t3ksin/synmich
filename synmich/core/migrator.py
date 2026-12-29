@@ -888,6 +888,13 @@ class Migrator:
             )
             if was_dup:
                 self.stats.bump("duplicate")
+                log.info(
+                    "Duplicate (already in Immich): %s (user=%s, syno_id=%s, immich_id=%s)",
+                    original_filename,
+                    uploader.name,
+                    syno_id,
+                    asset_id,
+                )
             else:
                 self.stats.bump("uploaded")
         else:
@@ -1512,20 +1519,24 @@ class Migrator:
             if not self.control.check():
                 break
 
-            if self.checkpoint.is_timeline_done(
-                session.name
-            ):
+            already_done = self.checkpoint.is_timeline_done(session.name)
+            reopening = already_done and self.checkpoint.has_failed_items(
+                user=session.name
+            )
+            if already_done and not reopening:
                 self._log(
                     f"⏭ Timeline {session.name} already done"
                 )
                 continue
 
+            failures_before = self.stats.failed
             self.stats.current_album = (
                 f"Timeline — {session.name}"
             )
-            self._log(
-                f"🕐 Timeline {session.name}..."
-            )
+            if not reopening:
+                self._log(
+                    f"🕐 Timeline {session.name}..."
+                )
 
             try:
                 items = session.syno.list_items()
@@ -1534,6 +1545,19 @@ class Migrator:
                     f"✖ Timeline {session.name}: {e}"
                 )
                 continue
+
+            if reopening:
+                if not self.checkpoint.has_failed_items(
+                    [str(it["id"]) for it in items], user=session.name
+                ):
+                    self._log(
+                        f"⏭ Timeline {session.name} already done"
+                    )
+                    continue
+                self._log(
+                    f"↻ Retrying failed items in previously completed "
+                    f"timeline: {session.name}"
+                )
 
             self.stats.begin_items(len(items))
             self._log(
@@ -1563,9 +1587,18 @@ class Migrator:
                 self.checkpoint.save()
                 return
 
-            self.checkpoint.mark_timeline_done(
-                session.name
-            )
+            if self.stats.failed == failures_before:
+                self.checkpoint.mark_timeline_done(
+                    session.name
+                )
+            else:
+                self.checkpoint.clear_timeline_done(
+                    session.name
+                )
+                self._log(
+                    f"⚠ Timeline '{session.name}' incomplete — "
+                    f"failed items will be retried"
+                )
             self.checkpoint.save()
 
     def run_shared_space(self) -> None:
@@ -1582,19 +1615,33 @@ class Migrator:
         if not owner:
             self._log("⚠ Shared Space: no owner session configured, skipping")
             return
-        if self.checkpoint.is_shared_space_done():
+        already_done = self.checkpoint.is_shared_space_done()
+        reopening = already_done and self.checkpoint.has_failed_items()
+        if already_done and not reopening:
             self._log("⏭ Shared Space already done")
             return
 
+        failures_before = self.stats.failed
         self.stats.current_step = "shared_space"
         self.stats.current_album = "Shared Space"
-        self._log(f"🖼 Shared Space (owner: {owner.name})...")
+        if not reopening:
+            self._log(f"🖼 Shared Space (owner: {owner.name})...")
 
         try:
             items = owner.syno.list_shared_space_items()
         except Exception as e:
             self._log(f"✖ Shared Space list: {e}")
             return
+
+        if reopening:
+            if not self.checkpoint.has_failed_items(
+                [str(it["id"]) for it in items]
+            ):
+                self._log("⏭ Shared Space already done")
+                return
+            self._log(
+                "↻ Retrying failed items in previously completed Shared Space"
+            )
 
         self._log(f"   📸 {len(items)} items")
         if self.dry_run:
@@ -1624,7 +1671,13 @@ class Migrator:
             self.checkpoint.save()
             return
 
-        self.checkpoint.mark_shared_space_done()
+        if self.stats.failed == failures_before:
+            self.checkpoint.mark_shared_space_done()
+        else:
+            self.checkpoint.clear_shared_space_done()
+            self._log(
+                "⚠ Shared Space incomplete — failed items will be retried"
+            )
         self.checkpoint.save()
 
     def _start_keepalives(self):

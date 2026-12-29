@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## [2.4.3] - 2026-12-29
+
+### Fixed
+
+- **Timeline and Shared Space failures not retried (#23).** Previously,
+  `run_timeline()` and `run_shared_space()` marked the timeline and Shared
+  Space as done even when items failed during the run, so re-running
+  `synmich migrate` without `--reset` skipped them entirely. They now stay
+  incomplete when any item fails, matching album behavior, and previously
+  completed timelines and Shared Space runs in existing checkpoints are
+  reopened automatically when unresolved failures remain.
+- **Stale failure records in checkpoints (#23).** Successful retries now clear
+  resolved items from `failed_items`, and `synmich checkpoints show` filters
+  out already-recovered failures.
+- **Duplicates missing from `migration.log` (#23).** Assets reported as
+  duplicates by Immich (already present via SHA1 checksum) are now logged to
+  `migration.log` with filename, user, Synology ID and Immich asset ID.
+- **Transient Synology HTTP 502/503/504 overload retries (#23).** Download
+  retries on HTTP 429/502/503/504 now use exponential backoff with jitter
+  (honoring `Retry-After` when present, capped at 60s) instead of a short
+  linear delay across parallel workers.
+
 ## [2.4.2] - 2026-12-05
 
 ### Fixed

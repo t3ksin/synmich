@@ -322,6 +322,13 @@ class Checkpoint:
         with self.lock:
             return self.data.get("syno_to_immich", {}).get(user, {}).get(str(syno_id))
 
+    def _clear_failed_locked(self, user: str, syno_id: str) -> None:
+        failed_user = self.data.get("failed_items", {}).get(user)
+        if failed_user is not None:
+            failed_user.pop(str(syno_id), None)
+            if not failed_user:
+                self.data["failed_items"].pop(user, None)
+
     def mark_uploaded(
         self,
         user: str,
@@ -341,6 +348,7 @@ class Checkpoint:
             self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
                 str(syno_id)
             ] = immich_id
+            self._clear_failed_locked(user, syno_id)
             key = "duplicate" if was_duplicate else "uploaded"
             self.data["counters"][key] = (
                 self.data["counters"].get(key, 0) + 1
@@ -357,6 +365,7 @@ class Checkpoint:
             self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
                 str(syno_id)
             ] = immich_id
+            self._clear_failed_locked(user, syno_id)
             self.data["counters"]["linked"] = (
                 self.data["counters"].get("linked", 0) + 1
             )
@@ -366,6 +375,7 @@ class Checkpoint:
             self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
                 str(syno_id)
             ] = immich_id
+            self._clear_failed_locked(user, syno_id)
             self.data["counters"]["duplicate"] = (
                 self.data["counters"].get("duplicate", 0) + 1
             )
@@ -379,16 +389,39 @@ class Checkpoint:
                 self.data["counters"].get("failed", 0) + 1
             )
 
-    def has_failed_items(self, syno_ids: Optional[List[str]] = None) -> bool:
-        """Whether unresolved failures exist, optionally restricted to an album.
-
-        Older versions marked albums complete even when some items failed.
-        Ignore stale failure records for items since migrated successfully.
-        """
-        wanted = set(syno_ids) if syno_ids is not None else None
+    def unresolved_failed_items(self) -> Dict[str, Dict[str, str]]:
+        """Return failed items per user that have not since been migrated."""
+        out: Dict[str, Dict[str, str]] = {}
         with self.lock:
             for user, failed in self.data.get("failed_items", {}).items():
                 completed = self.data.get("syno_to_immich", {}).get(user, {})
+                pending = {
+                    item_id: err
+                    for item_id, err in failed.items()
+                    if item_id not in completed
+                }
+                if pending:
+                    out[user] = pending
+        return out
+
+    def has_failed_items(
+        self,
+        syno_ids: Optional[List[str]] = None,
+        user: Optional[str] = None,
+    ) -> bool:
+        """Whether unresolved failures exist, optionally restricted to a user or ids.
+
+        Older versions marked albums, timelines, and Shared Space complete even
+        when some items failed. Ignore stale failure records for items since
+        migrated successfully.
+        """
+        wanted = set(syno_ids) if syno_ids is not None else None
+        with self.lock:
+            failed_by_user = self.data.get("failed_items", {})
+            users = [user] if user is not None else list(failed_by_user.keys())
+            for u in users:
+                failed = failed_by_user.get(u, {})
+                completed = self.data.get("syno_to_immich", {}).get(u, {})
                 if any(
                     item_id not in completed and (wanted is None or item_id in wanted)
                     for item_id in failed
@@ -416,6 +449,11 @@ class Checkpoint:
         with self.lock:
             self.data.setdefault("timeline_done", {})[user] = True
 
+    def clear_timeline_done(self, user: str) -> None:
+        """Mark a user's timeline incomplete so failed items are retried."""
+        with self.lock:
+            self.data.setdefault("timeline_done", {})[user] = False
+
     def is_shared_space_done(self) -> bool:
         with self.lock:
             return self.data.get("shared_space_done", False) is True
@@ -423,6 +461,10 @@ class Checkpoint:
     def mark_shared_space_done(self) -> None:
         with self.lock:
             self.data["shared_space_done"] = True
+
+    def clear_shared_space_done(self) -> None:
+        with self.lock:
+            self.data["shared_space_done"] = False
 
     def mark_skipped_already_done(self) -> None:
         """Increment the counter of skipped items (already migrated)."""

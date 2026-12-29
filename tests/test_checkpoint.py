@@ -70,3 +70,39 @@ def test_shared_space_done_flag(tmp_path):
     cp.save()
     cp2 = Checkpoint(path=tmp_path / "cp.json")
     assert cp2.is_shared_space_done() is True
+    cp2.clear_shared_space_done()
+    assert cp2.is_shared_space_done() is False
+
+
+def test_mark_uploaded_and_linked_clear_failed_items(tmp_path):
+    cp = Checkpoint(path=tmp_path / "cp.json")
+    cp.mark_failed("alice", "10", "http_502")
+    cp.mark_failed("alice", "11", "external_match_not_found")
+    cp.mark_failed("bob", "20", "http_502")
+
+    assert cp.has_failed_items(user="alice") is True
+    assert cp.has_failed_items(user="bob") is True
+    assert cp.has_failed_items(user="charlie") is False
+
+    cp.mark_uploaded("alice", "10", "imm-10")
+    cp.mark_linked("alice", "11", "imm-11")
+
+    assert cp.has_failed_items(user="alice") is False
+    assert "alice" not in cp.data["failed_items"]
+    assert cp.unresolved_failed_items() == {"bob": {"20": "http_502"}}
+
+
+def test_unresolved_failed_items_filters_stale_records(tmp_path):
+    cp = Checkpoint(path=tmp_path / "cp.json")
+    # Simulate a legacy checkpoint where failed_items was not pruned on retry.
+    cp.data["failed_items"] = {"alice": {"1": "http_502", "2": "http_502"}}
+    cp.data["syno_to_immich"] = {"alice": {"1": "imm-1"}}
+    assert cp.unresolved_failed_items() == {"alice": {"2": "http_502"}}
+
+
+def test_clear_timeline_done(tmp_path):
+    cp = Checkpoint(path=tmp_path / "cp.json")
+    cp.mark_timeline_done("alice")
+    assert cp.is_timeline_done("alice") is True
+    cp.clear_timeline_done("alice")
+    assert cp.is_timeline_done("alice") is False

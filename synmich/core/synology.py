@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+import random
 import threading
 import time
 import zipfile
@@ -227,6 +228,27 @@ class SynologyClient:
 
     def close_downloads(self) -> None:
         self._download_pool.close()
+
+    def _retry_delay(
+        self,
+        attempt: int,
+        status_code: Optional[int] = None,
+        retry_after: Optional[str] = None,
+    ) -> float:
+        """Compute retry delay, using exponential backoff with jitter on 5xx/429."""
+        if self.retry_backoff_s <= 0:
+            return 0.0
+        if status_code in (429, 502, 503, 504):
+            if retry_after:
+                try:
+                    parsed = float(retry_after)
+                    if parsed > 0:
+                        return min(60.0, parsed)
+                except ValueError:
+                    pass
+            base = min(60.0, float(self.retry_backoff_s) * (2 ** (attempt - 1)))
+            return base + random.uniform(0.0, base * 0.25)
+        return float(self.retry_backoff_s * attempt)
 
     def _retry(self, fn, *args, **kwargs):
         last = None
@@ -671,11 +693,17 @@ class SynologyClient:
                 return None
 
             if r.status_code != 200:
-                last_error = f"http_{r.status_code}"
+                status = r.status_code
+                retry_after = r.headers.get("Retry-After")
+                last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
                 if attempt < self.max_retries:
-                    time.sleep(self.retry_backoff_s * attempt)
+                    time.sleep(
+                        self._retry_delay(
+                            attempt, status_code=status, retry_after=retry_after
+                        )
+                    )
                     continue
                 log.warning(
                     "Download failed %s (id=%s unit=%s): %s",
@@ -864,11 +892,17 @@ class SynologyClient:
                 return None
 
             if r.status_code != 200:
-                last_error = f"http_{r.status_code}"
+                status = r.status_code
+                retry_after = r.headers.get("Retry-After")
+                last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
                 if attempt < self.max_retries:
-                    time.sleep(self.retry_backoff_s * attempt)
+                    time.sleep(
+                        self._retry_delay(
+                            attempt, status_code=status, retry_after=retry_after
+                        )
+                    )
                     continue
                 log.warning(
                     "Live zip download failed %s (id=%s): %s",

@@ -412,38 +412,50 @@ class ImmichClient:
         is_archived: Optional[bool] = None,
         date_time_original: Optional[str] = None,
     ) -> bool:
-        """Update metadata on an existing Immich asset via PUT /api/assets/{id}."""
-        payload: Dict[str, Any] = {}
+        """Update metadata on an existing Immich asset (supports Immich v1 PUT and v2 PATCH)."""
+        base_payload: Dict[str, Any] = {}
         if description is not None and description != "":
-            payload["description"] = description
+            base_payload["description"] = description
         if latitude is not None and longitude is not None:
             if not (latitude == 0.0 and longitude == 0.0):
-                payload["latitude"] = latitude
-                payload["longitude"] = longitude
+                base_payload["latitude"] = latitude
+                base_payload["longitude"] = longitude
         if is_favorite is not None:
-            payload["isFavorite"] = bool(is_favorite)
-        if is_archived is not None:
-            payload["isArchived"] = bool(is_archived)
+            base_payload["isFavorite"] = bool(is_favorite)
         if date_time_original:
-            payload["dateTimeOriginal"] = date_time_original
-        if not payload:
+            base_payload["dateTimeOriginal"] = date_time_original
+
+        if not base_payload and is_archived is None:
             return True
 
-        def _do():
-            r = self._request(
-                "put",
-                f"{self.base_url}/assets/{asset_id}",
-                headers=self._headers({"Content-Type": "application/json"}),
-                json=payload,
-                timeout=self.timeout,
-            )
-            r.raise_for_status()
-            return True
+        modern_payload = dict(base_payload)
+        legacy_payload = dict(base_payload)
+        if is_archived is not None:
+            modern_payload["visibility"] = "archive" if is_archived else "timeline"
+            legacy_payload["isArchived"] = bool(is_archived)
 
-        try:
-            return bool(self._retry(_do))
-        except Exception:
-            return False
+        url = f"{self.base_url}/assets/{asset_id}"
+        headers = self._headers({"Content-Type": "application/json"})
+
+        for method in ("put", "patch"):
+            for payload in (
+                (modern_payload, legacy_payload)
+                if modern_payload != legacy_payload
+                else (modern_payload,)
+            ):
+                try:
+                    r = self._retry(
+                        lambda m=method, p=payload: self._request(
+                            m, url, headers=headers, json=p, timeout=self.timeout
+                        )
+                    )
+                except Exception:  # noqa: BLE001
+                    continue
+                if r.status_code in (200, 201, 204):
+                    return True
+                if r.status_code in (404, 405):
+                    break  # switch HTTP method (PUT <-> PATCH)
+        return False
 
     def add_assets_to_album(
         self, album_id: str, asset_ids: List[str]

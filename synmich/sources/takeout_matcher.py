@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import re
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,6 +79,7 @@ class ArchiveEntry:
     member: str          # path inside zip, or relative path from root folder
     size: int
     is_zip: bool
+    crc32: Optional[int] = None
 
     def read_bytes(self) -> bytes:
         if self.is_zip:
@@ -171,8 +173,12 @@ class TakeoutScanSummary:
         }
 
 
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
 def _normalize_member_path(raw: str) -> str:
-    p = raw.replace("\\", "/").lstrip("/")
+    p = _nfc(raw).replace("\\", "/").lstrip("/")
     # Strip leading "Takeout/Google Photos/" (or localized equivalent) when present.
     parts = [seg for seg in p.split("/") if seg and seg != "."]
     if parts and parts[0].lower() == "takeout":
@@ -278,7 +284,13 @@ def _collect_entries(paths: Sequence[Path]) -> Tuple[List[Tuple[str, ArchiveEntr
                     norm = _normalize_member_path(info.filename)
                     entries.append((
                         norm,
-                        ArchiveEntry(container=zp, member=info.filename, size=info.file_size, is_zip=True),
+                        ArchiveEntry(
+                            container=zp,
+                            member=info.filename,
+                            size=info.file_size,
+                            is_zip=True,
+                            crc32=info.CRC,
+                        ),
                     ))
         except zipfile.BadZipFile as e:
             log.warning("Skipping corrupt zip %s: %s", zp, e)
@@ -312,7 +324,7 @@ def _find_sidecar(
     if not folder_jsons:
         return None
 
-    low = filename.lower()
+    low = _nfc(filename).lower()
 
     # 1) Direct exact patterns (legacy + new supplemental-metadata).
     for cand in (
@@ -324,6 +336,7 @@ def _find_sidecar(
             return folder_jsons[cand]
 
     # 2) Numbered duplicates: IMG_001(1).jpg -> IMG_001.jpg(1).json / .supplemental-metadata(1).json
+    # Also handles combined 46-char truncation + (1) suffix (e.g. long_name_....j(1).json).
     m_num = _NUMBERED_MEDIA_RE.match(low)
     if m_num:
         base_with_ext = f"{m_num.group('stem')}{m_num.group('ext')}"
@@ -335,14 +348,20 @@ def _find_sidecar(
         ):
             if cand in folder_jsons:
                 return folder_jsons[cand]
-        # Truncated numbered candidate
+        for full in (f"{base_with_ext}.supplemental-metadata", base_with_ext):
+            if len(full) > 46:
+                trunc_num = f"{full[:46]}{num}.json"
+                if trunc_num in folder_jsons:
+                    return folder_jsons[trunc_num]
+                trunc_short = f"{full[: 46 - len(num)]}{num}.json"
+                if trunc_short in folder_jsons:
+                    return folder_jsons[trunc_short]
+        prefix_len = min(len(base_with_ext), 36)
         for jname, jentry in folder_jsons.items():
-            if jname.endswith(f"{num}.json") and jname.startswith(base_with_ext[:40]):
+            if jname.endswith(f"{num}.json") and jname.startswith(base_with_ext[:prefix_len]):
                 return jentry
 
     # 3) Google 46-character truncation rule (both filename.json and supplemental-metadata).
-    # Example: "very_long_photo_name_1234567890.jpg.supplemental-metadata.json"
-    # gets truncated to "<first 46 chars>.json".
     for full in (f"{low}.supplemental-metadata", low):
         if len(full) > 46:
             trunc = f"{full[:46]}.json"
@@ -361,17 +380,30 @@ def _find_sidecar(
     m_ed = _EDITED_RE.match(stem)
     if m_ed:
         orig_name = f"{m_ed.group('stem')}{ext}"
-        return _find_sidecar(orig_name, folder_jsons)
+        found = _find_sidecar(orig_name, folder_jsons)
+        if found is not None:
+            return found
+
+    # 5) Cross-extension fallback (e.g. IMG_1234.HEIC paired with IMG_1234.JPG.json
+    #    or IMG_1234.PNG paired with IMG_1234.JPG.supplemental-metadata.json).
+    stem_dot = f"{stem}."
+    for jname, jentry in folder_jsons.items():
+        if not jname.startswith(stem_dot) or not jname.endswith(".json"):
+            continue
+        rest = jname[len(stem_dot):]
+        alt_ext = "." + rest.split(".", 1)[0]
+        if alt_ext in MEDIA_EXTS and alt_ext != ext:
+            return jentry
 
     return None
 
 
 def _is_edited_filename(filename: str) -> Tuple[bool, str]:
     """Return (is_edited, canonical_original_filename_lower)."""
-    p = Path(filename)
+    p = Path(_nfc(filename))
     m = _EDITED_RE.match(p.stem)
     if not m:
-        return False, filename.lower()
+        return False, _nfc(filename).lower()
     return True, f"{m.group('stem')}{p.suffix}".lower()
 
 
@@ -489,6 +521,14 @@ def scan_takeout(
             bucket = buckets.setdefault(bkey, [])
             matched_existing: Optional[TakeoutMediaItem] = None
             for cand in bucket:
+                # If both entries come from ZIPs and have differing CRC32s,
+                # they are definitively different files despite equal name+size.
+                if (
+                    cand.entry.crc32 is not None
+                    and entry.crc32 is not None
+                    and cand.entry.crc32 != entry.crc32
+                ):
+                    continue
                 t1 = cand.metadata.taken_timestamp
                 t2 = meta.taken_timestamp
                 if t1 is None or t2 is None or abs(t1 - t2) <= 2.0:
@@ -505,7 +545,8 @@ def scan_takeout(
                 continue
 
             ts_bucket = int(meta.taken_timestamp) if meta.taken_timestamp else 0
-            dedup_raw = f"{fname.lower()}|{entry.size}|{ts_bucket}|{len(bucket)}"
+            crc_part = entry.crc32 if entry.crc32 is not None else 0
+            dedup_raw = f"{fname.lower()}|{entry.size}|{crc_part}|{ts_bucket}|{len(bucket)}"
             item_id = hashlib.sha1(dedup_raw.encode("utf-8")).hexdigest()[:20]
             albums_set: Set[str] = {album_name} if album_name else set()
             bucket.append(

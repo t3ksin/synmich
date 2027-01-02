@@ -172,3 +172,192 @@ def test_live_photo_pairing_and_takeout_migrator_upload_and_retry(tmp_path):
     assert stats2.failed == 0
     assert cp.has_failed_items(source="takeout", user="jeffrey") is False
     cp.close()
+
+
+def test_macos_nfd_crc32_dedup_cross_extension_and_truncated_numbered(tmp_path):
+    import unicodedata
+
+    nfd_edited = unicodedata.normalize("NFD", "DSC001-modifié.JPG")
+    long_num_media = "IMG_20240715_very_long_vacation_filename_123456(1).jpg"
+    long_base = "IMG_20240715_very_long_vacation_filename_123456.jpg"
+    trunc_num_json = f"{(long_base + '.supplemental-metadata')[:43]}(1).json"
+
+    _make_zip(
+        tmp_path / "takeout-a.zip",
+        {
+            # NFD accent filename (as produced on macOS)
+            "Takeout/Google Photos/Photos de 2024/DSC001.JPG": b"\xff\xd8\xffORIG",
+            f"Takeout/Google Photos/Photos de 2024/{nfd_edited}": b"\xff\xd8\xffEDIT",
+            "Takeout/Google Photos/Photos de 2024/DSC001.JPG.json": {
+                "photoTakenTime": {"timestamp": "1710000000"},
+            },
+            # Cross-extension sidecar: HEIC paired with JPG.json
+            "Takeout/Google Photos/Photos from 2024/IMG_5000.HEIC": b"\x00\x00\x00\x18ftypheic",
+            "Takeout/Google Photos/Photos from 2024/IMG_5000.JPG.json": {
+                "photoTakenTime": {"timestamp": "1715000000"},
+            },
+            # Truncated 46-char + numbered (1)
+            f"Takeout/Google Photos/Photos from 2024/{long_num_media}": b"\xff\xd8\xffLONG",
+            f"Takeout/Google Photos/Photos from 2024/{trunc_num_json}": {
+                "photoTakenTime": {"timestamp": "1716000000"},
+            },
+            # Same filename + EXACT same byte size (10 bytes), DIFFERENT content (different CRC32)
+            "Takeout/Google Photos/Photos from 2022/IMG_0001.JPG": b"\xff\xd8\xffAAAAAAA",
+            "Takeout/Google Photos/Photos from 2023/IMG_0001.JPG": b"\xff\xd8\xffBBBBBBB",
+        },
+    )
+
+    # edited-only mode must recognize NFD "-modifié" and drop original DSC001.JPG
+    summary = scan_takeout([tmp_path], edited_mode="edited-only")
+    assert summary.edited_skipped == 1
+    # 5 items: edited DSC001, IMG_5000.HEIC, long_num_media, and BOTH distinct IMG_0001.JPG!
+    assert summary.total_media == 5
+    by_name = {}
+    for it in summary.items:
+        by_name.setdefault(it.filename, []).append(it)
+    assert len(by_name["IMG_0001.JPG"]) == 2
+    assert by_name["IMG_5000.HEIC"][0].metadata.taken_timestamp == 1715000000.0
+    assert by_name[long_num_media][0].metadata.taken_timestamp == 1716000000.0
+
+
+def test_takeout_end_to_end_over_real_http_immich_mock(tmp_path):
+    """Full end-to-end HTTP pipeline: ZIP stream -> Immich upload -> PATCH fallback -> album -> SQLite resume."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from synmich.core.immich import ImmichClient
+
+    _make_zip(
+        tmp_path / "takeout-e2e.zip",
+        {
+            "Takeout/Google Photos/Alps Trip/IMG_9001.HEIC": b"\x00\x00\x00\x18ftypheicDATA",
+            "Takeout/Google Photos/Alps Trip/IMG_9001.MP4": b"\x00\x00\x00\x18ftypqt  MOV",
+            "Takeout/Google Photos/Alps Trip/IMG_9001.HEIC.supplemental-metadata.json": {
+                "photoTakenTime": {"timestamp": "1720000000"},
+                "description": "Matterhorn sunrise",
+                "geoData": {"latitude": 45.9763, "longitude": 7.6586},
+                "favorited": True,
+                "archived": True,
+            },
+            "Takeout/Google Photos/Alps Trip/metadata.json": {"title": "Alps Trip"},
+        },
+    )
+
+    recorded = {"uploads": [], "patches": [], "albums": [], "album_adds": []}
+
+    class ImmichMockHandler(BaseHTTPRequestHandler):
+        def _read_json(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8")) if raw else {}
+
+        def _send(self, code, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/api/albums":
+                self._send(200, [])
+            else:
+                self._send(200, {"id": "u1", "email": "test@local"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            if self.path == "/api/assets":
+                aid = f"asset-{len(recorded['uploads']) + 1}"
+                recorded["uploads"].append({
+                    "id": aid,
+                    "checksum": self.headers.get("x-immich-checksum"),
+                    "body_len": len(raw),
+                    "has_live_link": b"livePhotoVideoId" in raw,
+                    "has_hidden": b"hidden" in raw,
+                })
+                self._send(201, {"id": aid, "status": "created"})
+            elif self.path == "/api/albums":
+                payload = json.loads(raw.decode("utf-8"))
+                recorded["albums"].append(payload["albumName"])
+                self._send(201, {"id": "alb-99"})
+            else:
+                self._send(404, {})
+
+        def do_PUT(self):
+            if self.path.startswith("/api/assets/"):
+                # Simulate Immich v2 rejecting PUT with 405 -> forces PATCH fallback!
+                self._read_json()
+                self._send(405, {"message": "Use PATCH"})
+            elif self.path == "/api/albums/alb-99/assets":
+                payload = self._read_json()
+                recorded["album_adds"].extend(payload["ids"])
+                self._send(200, [{"id": i, "success": True} for i in payload["ids"]])
+            else:
+                self._send(404, {})
+
+        def do_PATCH(self):
+            if self.path.startswith("/api/assets/"):
+                recorded["patches"].append((self.path, self._read_json()))
+                self._send(200, {"ok": True})
+            else:
+                self._send(404, {})
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ImmichMockHandler)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        cp = Checkpoint(path=tmp_path / "e2e.sqlite3")
+        stats = MigrationStats()
+        mig = TakeoutMigrator(
+            [tmp_path / "takeout-e2e.zip"],
+            "jeffrey",
+            ImmichClient(url, "test-key", max_retries=1),
+            cp,
+            stats,
+            MigrationControl(),
+            workers=1,
+        )
+        mig.run()
+
+        assert stats.uploaded == 1
+        assert stats.failed == 0
+        # 2 uploads: motion video (hidden) + still image (with livePhotoVideoId)
+        assert len(recorded["uploads"]) == 2
+        assert recorded["uploads"][0]["has_hidden"] is True
+        assert recorded["uploads"][1]["has_live_link"] is True
+        # PATCH fallback succeeded with modern visibility="archive" + GPS + description
+        assert len(recorded["patches"]) == 1
+        _, patch_body = recorded["patches"][0]
+        assert patch_body["description"] == "Matterhorn sunrise"
+        assert patch_body["latitude"] == 45.9763
+        assert patch_body["visibility"] == "archive"
+        assert patch_body["isFavorite"] is True
+        # Album created and linked to still asset
+        assert recorded["albums"] == ["Alps Trip"]
+        assert recorded["album_adds"] == ["asset-2"]
+
+        # Second run: SQLite skips everything with ZERO HTTP uploads!
+        uploads_before = len(recorded["uploads"])
+        stats2 = MigrationStats()
+        mig2 = TakeoutMigrator(
+            [tmp_path / "takeout-e2e.zip"],
+            "jeffrey",
+            ImmichClient(url, "test-key", max_retries=1),
+            cp,
+            stats2,
+            MigrationControl(),
+            workers=1,
+        )
+        mig2.run()
+        assert len(recorded["uploads"]) == uploads_before
+        assert stats2.skipped == 1
+        cp.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+        t.join(timeout=2)

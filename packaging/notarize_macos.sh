@@ -32,9 +32,14 @@ if [ -z "$IDENTITY" ]; then
 fi
 
 echo "Signing $APP with: $IDENTITY"
-# Sign inner Mach-O binaries & libraries first, then the top-level .app bundle.
-find "$APP/Contents" -type f \( -name "*.so" -o -name "*.dylib" -o -perm -111 \) | while read -r bin; do
-  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$bin"
+# Sign inner Mach-O binaries, libraries, and nested frameworks first, then the top-level .app bundle.
+find "$APP/Contents" -type f \( -name "*.so" -o -name "*.dylib" -o -perm -111 \) | while IFS= read -r bin; do
+  if file "$bin" | grep -q "Mach-O"; then
+    codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$bin"
+  fi
+done
+find "$APP/Contents/Frameworks" -maxdepth 1 -name "*.framework" | while IFS= read -r fw; do
+  codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$fw"
 done
 codesign --force --options runtime --timestamp --entitlements "$ENTITLEMENTS" --sign "$IDENTITY" "$APP"
 codesign --verify --deep --strict --verbose=2 "$APP"

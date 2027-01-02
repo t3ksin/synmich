@@ -167,6 +167,8 @@ def cmd_takeout(args) -> int:
     stats.start_time = _time.time()
     control = MigrationControl()
     cp = Checkpoint(config=config)
+    interrupted = False
+    summary = None
     try:
         mig = TakeoutMigrator(
             paths=paths,
@@ -181,12 +183,17 @@ def cmd_takeout(args) -> int:
             dry_run=args.dry_run,
             retry_failed_only=args.retry_failed,
         )
-        summary = mig.run()
+        try:
+            summary = mig.run()
+        except KeyboardInterrupt:
+            control.stop()
+            interrupted = True
+            warn("Interrupted by user — progress saved in SQLite checkpoint.")
     finally:
         cp.close()
 
     console.print()
-    if args.dry_run:
+    if args.dry_run and summary is not None:
         console.print(Panel(
             f"[bold]Archives scanned :[/] {summary.archives_scanned}\n"
             f"[bold]Media items      :[/] {summary.total_media}\n"
@@ -200,14 +207,23 @@ def cmd_takeout(args) -> int:
             padding=(1, 3),
         ))
     else:
+        if interrupted:
+            title = "[bold yellow]⏸  TAKEOUT INTERRUPTED (resumable)[/]"
+            border = "yellow"
+        elif not stats.failed:
+            title = "[bold green]✅  GOOGLE TAKEOUT COMPLETE[/]"
+            border = "green"
+        else:
+            title = "[bold yellow]⚠  TAKEOUT COMPLETE (with failures)[/]"
+            border = "yellow"
         console.print(Panel(
             f"[bold]Uploaded   :[/] [green]{stats.uploaded}[/]\n"
             f"[bold]Duplicates :[/] {stats.duplicate}\n"
             f"[bold]Skipped    :[/] {stats.skipped}\n"
             f"[bold]Failed     :[/] " + (f"[red]{stats.failed}[/]" if stats.failed else "0") + "\n"
             f"[bold]Albums     :[/] {stats.albums_done}",
-            title="[bold green]✅  GOOGLE TAKEOUT COMPLETE[/]" if not stats.failed else "[bold yellow]⚠  TAKEOUT COMPLETE (with failures)[/]",
-            border_style="green" if not stats.failed else "yellow",
+            title=title,
+            border_style=border,
             padding=(1, 3),
         ))
     console.print()

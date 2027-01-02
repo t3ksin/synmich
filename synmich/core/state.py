@@ -15,9 +15,11 @@ import csv
 import io
 import json
 import logging
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +28,14 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 log = logging.getLogger("synmich")
 
 SCHEMA_VERSION = "3"
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(val: Any) -> Any:
+    """Neutralize spreadsheet formula injection when exporting CSV cells."""
+    if isinstance(val, str) and val and val[0] in _CSV_FORMULA_PREFIXES:
+        return "'" + val
+    return val
 
 
 def _now_iso() -> str:
@@ -61,6 +71,10 @@ class MigrationState:
             check_same_thread=False,
             timeout=30.0,
         )
+        try:
+            os.chmod(self.db_path, stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
         if legacy_json_path is not None and legacy_json_path.exists():
@@ -620,8 +634,13 @@ class MigrationState:
             data = self.list_duplicates(source=source, limit=100_000, offset=0)
             for row in data["items"]:
                 writer.writerow([
-                    row["source"], row["user"], row["item_id"], row["immich_id"],
-                    row["filename"], row["scope_key"], row["updated_at"],
+                    _csv_safe(row["source"]),
+                    _csv_safe(row["user"]),
+                    _csv_safe(row["item_id"]),
+                    _csv_safe(row["immich_id"]),
+                    _csv_safe(row["filename"]),
+                    _csv_safe(row["scope_key"]),
+                    _csv_safe(row["updated_at"]),
                 ])
         else:
             writer.writerow([
@@ -631,9 +650,15 @@ class MigrationState:
             data = self.list_failures(source=source, limit=100_000, offset=0)
             for row in data["items"]:
                 writer.writerow([
-                    row["source"], row["user"], row["item_id"], row["filename"],
-                    row["scope_key"], row["error_code"], row["error_detail"],
-                    row["attempts"], row["updated_at"],
+                    _csv_safe(row["source"]),
+                    _csv_safe(row["user"]),
+                    _csv_safe(row["item_id"]),
+                    _csv_safe(row["filename"]),
+                    _csv_safe(row["scope_key"]),
+                    _csv_safe(row["error_code"]),
+                    _csv_safe(row["error_detail"]),
+                    row["attempts"],
+                    _csv_safe(row["updated_at"]),
                 ])
         return buf.getvalue()
 

@@ -4,3 +4,5 @@ urllib3>=2.0
 PyYAML>=6.0
 rich>=13.7
 textual>=0.50
+fastapi>=0.115
+uvicorn[standard]>=0.30

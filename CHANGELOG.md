@@ -10,9 +10,10 @@
   interface (`synmich web`, now also launched by `synmich gui`) faithfully
   preserving Synmich's dark technical layout while adding live SSE progress,
   an interactive 2FA OTP prompt, a server-side folder/ZIP browser for Docker,
-  a workers slider, and optional password protection (`SYNMICH_PASSWORD`)
-  when exposed on a LAN. The legacy Tkinter UI remains accessible via
-  `synmich gui --legacy-tk`.
+  a workers slider, and automatic password protection (`SYNMICH_PASSWORD`,
+  always enforced when exposed on a LAN / `0.0.0.0`, with CSRF protection,
+  login rate-limiting, and optional `SYNMICH_ALLOWED_ROOTS` confinement).
+  The legacy Tkinter UI remains accessible via `synmich gui --legacy-tk`.
 - **Google Takeout → Immich (`synmich takeout` & Web UI tab).** Stream
   multiple split Google Takeout `.zip` archives or Safari-extracted folders
   (`Takeout`, `Takeout-2`, `Takeout-3`) straight into Immich without

@@ -50,6 +50,12 @@ htmlcov/
 # synmich
 synmich_backup/
 backup/
+docker/config/
+docker/data/
+docker/takeout/
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 migration.log
 migration_checkpoint.json
 checkpoint.json

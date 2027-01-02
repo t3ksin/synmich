@@ -135,7 +135,11 @@ def show_stats(app):
 
     _section(dlg, "Saved progress (all runs)")
     try:
-        s = Checkpoint(config=app.cfg).get_summary()
+        cp = Checkpoint(config=app.cfg)
+        try:
+            s = cp.get_summary()
+        finally:
+            cp.close()
     except Exception:  # noqa: BLE001
         s = {}
     _row(dlg, "Photos uploaded", str(s.get("uploaded", 0)), W.GREEN)
@@ -176,7 +180,11 @@ def show_reset(app):
                          hover=hover).pack(fill="x")
 
     def _reset_progress():
-        Checkpoint(config=app.cfg).reset()
+        cp = Checkpoint(config=app.cfg)
+        try:
+            cp.reset()
+        finally:
+            cp.close()
         app.last_run = None
 
     def _reset_tokens():
@@ -325,15 +333,17 @@ def show_doctor(app):
         if not syno_url:
             after("syno", "fail", "No Synology address set in Settings.")
         else:
-            after("syno", "ok" if reach(syno_url) else "fail",
-                  syno_url if reach(syno_url) else f"Cannot reach {syno_url}.")
+            ok_syno = reach(syno_url)
+            after("syno", "ok" if ok_syno else "fail",
+                  syno_url if ok_syno else f"Cannot reach {syno_url}.")
 
         if not immich_url:
             after("immich", "warn", "No Immich address (only needed for "
                                     "Synology to Immich).")
         else:
-            after("immich", "ok" if reach(immich_url) else "fail",
-                  immich_url if reach(immich_url)
+            ok_imm = reach(immich_url)
+            after("immich", "ok" if ok_imm else "fail",
+                  immich_url if ok_imm
                   else f"Cannot reach {immich_url}.")
 
         issues = W.friendly_config(cfg)
@@ -350,8 +360,14 @@ def show_doctor(app):
 
             def check_syno(u, who):
                 sc = SynologyClient(syno_url, verify_ssl=verify)
-                return sc.login(u.get("syno_username", ""),
-                                u.get("syno_password", ""))
+                try:
+                    return sc.login(
+                        u.get("syno_username", ""),
+                        u.get("syno_password", ""),
+                        otp_provider=lambda _u: "",
+                    )
+                finally:
+                    sc.logout()
 
             if users:
                 details.append("Synology to Immich:")
@@ -364,12 +380,15 @@ def show_doctor(app):
                         continue
                     key = u.get("immich_api_key", "")
                     if key and immich_url:
+                        ic = ImmichClient(immich_url, key)
                         try:
-                            ImmichClient(immich_url, key).me()
+                            ic.me()
                             details.append(f"  {who}: OK (Synology + Immich)")
                         except Exception:  # noqa: BLE001
                             details.append(f"  {who}: Immich API key invalid")
                             all_ok = False
+                        finally:
+                            ic.close()
                     else:
                         details.append(f"  {who}: no Immich API key")
                         all_ok = False

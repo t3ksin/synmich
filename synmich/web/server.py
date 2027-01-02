@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 import copy
 import hashlib
 import hmac
@@ -18,6 +20,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
@@ -38,7 +41,7 @@ from synmich.core.device_tokens import _tokens_path
 from synmich.core.immich import ImmichClient
 from synmich.core.migrator import album_key
 from synmich.core.synology import SynologyClient
-from synmich.logging_setup import setup_logging
+from synmich.logging_setup import redact_secrets, setup_logging
 from synmich.sources.folder import scan_folder
 from synmich.sources.takeout_matcher import scan_takeout
 from synmich.web.jobs import JobManager, SyncScheduler, build_sessions_for_web
@@ -47,6 +50,67 @@ from synmich.web.otp_bridge import OTPBridge
 log = logging.getLogger("synmich")
 
 _SYSTEM_DSM_USERS = {"admin", "guest", "anonymous", "root"}
+_MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_LOGIN_WINDOW_S = 60.0
+_LOGIN_MAX_ATTEMPTS = 10
+
+
+def _allowed_roots() -> Optional[List[Path]]:
+    """Return optional list of allowed filesystem roots from SYNMICH_ALLOWED_ROOTS."""
+    raw = os.environ.get("SYNMICH_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return None
+    roots: List[Path] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if part:
+            roots.append(Path(part).expanduser().resolve())
+    return roots or None
+
+
+def _is_within_roots(target: Path, roots: List[Path]) -> bool:
+    resolved = target.resolve()
+    for root in roots:
+        if resolved == root or root in resolved.parents:
+            return True
+    return False
+
+
+def _ensure_path_allowed(target: Path) -> Path:
+    resolved = target.expanduser().resolve()
+    roots = _allowed_roots()
+    if roots is not None and not _is_within_roots(resolved, roots):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Path is outside allowed roots (SYNMICH_ALLOWED_ROOTS): {resolved}",
+        )
+    return resolved
+
+
+def _same_origin(origin_header: str, host_header: str) -> bool:
+    """Verify Origin matches Host (treating 127.0.0.1 and localhost as equivalent)."""
+    if not origin_header or origin_header.lower() == "null":
+        return False
+    parsed = urlparse(origin_header)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    origin_netloc = parsed.netloc.lower()
+    host_netloc = (host_header or "").strip().lower()
+    if not host_netloc:
+        return False
+    if origin_netloc == host_netloc:
+        return True
+
+    def _split(netloc: str):
+        if ":" in netloc and not netloc.endswith("]"):
+            h, p = netloc.rsplit(":", 1)
+            return h, p
+        return netloc, ""
+
+    oh, op = _split(origin_netloc)
+    hh, hp = _split(host_netloc)
+    local_aliases = {"127.0.0.1", "localhost", "[::1]"}
+    return oh in local_aliases and hh in local_aliases and op == hp
 
 
 def _resource_root() -> Path:
@@ -91,17 +155,29 @@ def _merge_secrets(existing: Dict[str, Any], incoming: Dict[str, Any]) -> Dict[s
     """Preserve existing passwords/API keys when the client submits blank fields."""
     merged = copy.deepcopy(incoming)
     for key in ("users", "backup_accounts"):
+        old_list = existing.get(key) or []
         old_by_name = {
             (u.get("name") or u.get("syno_username") or ""): u
-            for u in (existing.get(key) or [])
+            for u in old_list
+        }
+        old_by_syno = {
+            u.get("syno_username"): u
+            for u in old_list
+            if u.get("syno_username")
         }
         updated_list = []
         for u in merged.get(key, []) or []:
             item = dict(u)
+            orig_name = item.pop("_orig_name", None)
             item.pop("has_syno_password", None)
             item.pop("has_immich_api_key", None)
             lookup = item.get("name") or item.get("syno_username") or ""
-            prev = old_by_name.get(lookup, {})
+            prev = (
+                (old_by_name.get(orig_name) if orig_name else None)
+                or old_by_name.get(lookup)
+                or (old_by_syno.get(item.get("syno_username")) if item.get("syno_username") else None)
+                or {}
+            )
             if not item.get("syno_password") and prev.get("syno_password"):
                 item["syno_password"] = prev["syno_password"]
             if not item.get("immich_api_key") and prev.get("immich_api_key"):
@@ -212,13 +288,12 @@ def create_app(
     allow_shutdown: bool = False,
 ) -> FastAPI:
     setup_logging()
-    app = FastAPI(title="Synmich", version=__version__)
 
     auth_secret = password or os.environ.get("SYNMICH_PASSWORD") or ""
     auth_enabled = bool(require_auth or auth_secret)
     if auth_enabled and not auth_secret:
         auth_secret = secrets.token_urlsafe(18)
-        log.warning("Synmich Web UI auth token generated: %s", auth_secret)
+        log.warning("Synmich Web UI auth enabled with auto-generated token (see stdout/container logs).")
         print(f"\n  Synmich Web UI access password: {auth_secret}\n", flush=True)
 
     signing_key = secrets.token_bytes(32)
@@ -231,6 +306,10 @@ def create_app(
     otp_bridge = OTPBridge()
     jobs = JobManager(otp_bridge)
     scheduler = SyncScheduler(jobs, _load_or_default_config)
+    shutdown_flag = threading.Event()
+    login_attempts: Dict[str, deque] = defaultdict(deque)
+    login_lock = threading.Lock()
+
     initial_cfg = _load_or_default_config()
     sched_cfg = initial_cfg.get("schedule") or {}
     env_hours = os.environ.get("SYNMICH_SYNC_INTERVAL_HOURS", "").strip()
@@ -241,14 +320,39 @@ def create_app(
             pass
     elif sched_cfg.get("enabled"):
         scheduler.configure(True, float(sched_cfg.get("interval_hours", 24)))
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            shutdown_flag.set()
+            scheduler.stop()
+            otp_bridge.cancel_all()
+            if jobs.is_running():
+                jobs.stop()
+
+    app = FastAPI(title="Synmich", version=__version__, lifespan=lifespan)
     app.state.otp_bridge = otp_bridge
     app.state.jobs = jobs
     app.state.scheduler = scheduler
     app.state.auth_enabled = auth_enabled
     app.state.auth_secret = auth_secret
+    app.state.shutdown_flag = shutdown_flag
+    app.state.uvicorn_server = None
 
     @app.middleware("http")
-    async def auth_middleware(request: Request, call_next):
+    async def security_and_auth_middleware(request: Request, call_next):
+        # Block cross-site / cross-origin mutating requests (CSRF protection
+        # for both LAN and unauthenticated local desktop mode).
+        if request.method.upper() in _MUTATING_METHODS:
+            sec_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+            if sec_site == "cross-site":
+                return JSONResponse({"detail": "Cross-site request blocked"}, status_code=403)
+            origin = (request.headers.get("origin") or "").strip()
+            if origin and not _same_origin(origin, request.headers.get("host", "")):
+                return JSONResponse({"detail": "Cross-origin request blocked"}, status_code=403)
+
         if not auth_enabled:
             return await call_next(request)
         path = request.url.path
@@ -283,14 +387,24 @@ def create_app(
                 status_code=403,
                 detail="Shutdown is only available in local desktop mode.",
             )
+        shutdown_flag.set()
+        scheduler.stop()
+        otp_bridge.cancel_all()
         if jobs.is_running():
             jobs.stop()
 
         def _stop_soon():
-            time.sleep(0.35)
-            try:
-                os.kill(os.getpid(), signal.SIGINT)
-            except Exception:  # noqa: BLE001
+            time.sleep(0.25)
+            srv = app.state.uvicorn_server
+            if srv is not None:
+                srv.should_exit = True
+                return
+            if os.name != "nt":
+                try:
+                    os.kill(os.getpid(), signal.SIGINT)
+                except Exception:  # noqa: BLE001
+                    os._exit(0)
+            else:
                 os._exit(0)
 
         threading.Thread(target=_stop_soon, daemon=True).start()
@@ -307,11 +421,26 @@ def create_app(
         }
 
     @app.post("/api/auth/login")
-    def api_auth_login(body: LoginRequest, response: Response):
+    def api_auth_login(body: LoginRequest, request: Request, response: Response):
         if not auth_enabled:
             return {"ok": True}
+        client_ip = (request.client.host if request.client else "") or "unknown"
+        now = time.monotonic()
+        with login_lock:
+            dq = login_attempts[client_ip]
+            while dq and (now - dq[0]) > _LOGIN_WINDOW_S:
+                dq.popleft()
+            if len(dq) >= _LOGIN_MAX_ATTEMPTS:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed login attempts. Try again in a minute.",
+                )
         if not hmac.compare_digest(body.password or "", auth_secret):
+            with login_lock:
+                login_attempts[client_ip].append(now)
             raise HTTPException(status_code=401, detail="Invalid password")
+        with login_lock:
+            login_attempts.pop(client_ip, None)
         response.set_cookie(
             key="synmich_session",
             value=session_token,
@@ -514,7 +643,7 @@ def create_app(
     # ----------------------------------------------------------------- takeout
     @app.post("/api/takeout/scan")
     async def api_takeout_scan(body: TakeoutScanRequest):
-        paths = [Path(p).expanduser() for p in body.paths if p.strip()]
+        paths = [_ensure_path_allowed(Path(p)) for p in body.paths if p.strip()]
         if not paths:
             raise HTTPException(status_code=400, detail="Provide at least one folder or ZIP path.")
         missing = [str(p) for p in paths if not p.exists()]
@@ -534,7 +663,7 @@ def create_app(
     # ------------------------------------------------------------------ folder
     @app.post("/api/folder/scan")
     async def api_folder_scan(body: FolderScanRequest):
-        paths = [Path(p).expanduser() for p in body.paths if p.strip()]
+        paths = [_ensure_path_allowed(Path(p)) for p in body.paths if p.strip()]
         if not paths:
             raise HTTPException(status_code=400, detail="Provide at least one folder path.")
         missing = [str(p) for p in paths if not p.exists()]
@@ -790,8 +919,13 @@ def create_app(
 
     @app.get("/api/fs/browse")
     def api_fs_browse(path: str = "", context: str = ""):
+        allowed = _allowed_roots()
         roots: List[Dict[str, str]] = []
-        if os.name == "nt":
+        if allowed is not None:
+            for cand in allowed:
+                if cand.exists() and cand.is_dir():
+                    roots.append({"name": cand.name or str(cand), "path": str(cand)})
+        elif os.name == "nt":
             for letter in string.ascii_uppercase:
                 drive = Path(f"{letter}:\\")
                 if drive.exists():
@@ -806,20 +940,26 @@ def create_app(
                 if cand.exists() and cand.is_dir():
                     roots.append({"name": label, "path": str(cand.resolve())})
 
+        default_root = Path(roots[0]["path"]) if roots else Path.home()
         if path.strip():
             target = Path(path).expanduser()
-        elif context == "takeout" and Path("/takeout").is_dir():
+        elif context == "takeout" and Path("/takeout").is_dir() and (
+            allowed is None or _is_within_roots(Path("/takeout"), allowed)
+        ):
             target = Path("/takeout")
-        elif context == "backup" and Path("/data").is_dir():
+        elif context == "backup" and Path("/data").is_dir() and (
+            allowed is None or _is_within_roots(Path("/data"), allowed)
+        ):
             target = Path("/data")
         else:
-            target = Path.home()
+            target = default_root
 
+        target = _ensure_path_allowed(target)
         if not target.exists():
-            target = Path.home()
+            target = default_root.resolve()
         if target.is_file():
             target = target.parent
-        target = target.resolve()
+        target = _ensure_path_allowed(target)
 
         dirs = []
         zips = []
@@ -827,15 +967,20 @@ def create_app(
             for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
                 if entry.name.startswith("."):
                     continue
-                if entry.is_dir():
+                try:
+                    is_dir = entry.is_dir()
+                    is_file = (not is_dir) and entry.is_file()
+                except OSError:
+                    continue
+                if is_dir:
                     dirs.append({"name": entry.name, "path": str(entry)})
-                elif entry.is_file() and entry.suffix.lower() == ".zip":
+                elif is_file and entry.suffix.lower() == ".zip":
                     try:
                         sz = entry.stat().st_size
                     except OSError:
                         sz = 0
                     zips.append({"name": entry.name, "path": str(entry), "size": sz})
-        except PermissionError:
+        except OSError:
             pass
 
         free_gb: Optional[float] = None
@@ -844,7 +989,10 @@ def create_app(
         except OSError:
             pass
 
-        parent = str(target.parent) if target.parent != target else None
+        parent: Optional[str] = None
+        if target.parent != target:
+            if allowed is None or _is_within_roots(target.parent, allowed):
+                parent = str(target.parent)
         return {
             "path": str(target),
             "parent": parent,
@@ -927,11 +1075,14 @@ def create_app(
 
     @app.post("/api/jobs/takeout-migrate")
     def api_start_takeout_migrate(body: TakeoutMigrateRequest):
+        safe_paths = [str(_ensure_path_allowed(Path(p))) for p in body.paths if p.strip()]
+        if not safe_paths:
+            raise HTTPException(status_code=400, detail="Provide at least one folder or ZIP path.")
         cfg = _load_or_default_config()
         try:
             job = jobs.start_takeout_migrate(
                 cfg,
-                paths=body.paths,
+                paths=safe_paths,
                 user_name=body.user_name,
                 workers=body.workers,
                 edited_mode=body.edited_mode,
@@ -946,11 +1097,14 @@ def create_app(
 
     @app.post("/api/jobs/folder-migrate")
     def api_start_folder_migrate(body: FolderMigrateRequest):
+        safe_paths = [str(_ensure_path_allowed(Path(p))) for p in body.paths if p.strip()]
+        if not safe_paths:
+            raise HTTPException(status_code=400, detail="Provide at least one folder path.")
         cfg = _load_or_default_config()
         try:
             job = jobs.start_folder_migrate(
                 cfg,
-                paths=body.paths,
+                paths=safe_paths,
                 user_name=body.user_name,
                 workers=body.workers,
                 albums_from_subfolders=body.albums_from_subfolders,
@@ -966,11 +1120,12 @@ def create_app(
     def api_start_synology_backup(body: BackupStartRequest):
         if not body.dest.strip():
             raise HTTPException(status_code=400, detail="Destination folder is required.")
+        safe_dest = str(_ensure_path_allowed(Path(body.dest.strip())))
         cfg = _load_or_default_config()
         try:
             job = jobs.start_synology_backup(
                 cfg,
-                dest=body.dest.strip(),
+                dest=safe_dest,
                 selected=body.selected,
                 all_mode=body.all_mode,
                 owner_only=body.owner_only,
@@ -1000,7 +1155,7 @@ def create_app(
     async def api_job_stream(request: Request):
         async def event_gen():
             last_payload = ""
-            while True:
+            while not shutdown_flag.is_set():
                 if await request.is_disconnected():
                     break
                 snap = jobs.snapshot()
@@ -1072,5 +1227,16 @@ def run_web_server(
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    # log_config=None avoids Uvicorn's ColourizedFormatter crashing with
+    # AttributeError when sys.stdout/sys.stderr is None (windowed .app/.exe).
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="warning",
+        log_config=None,
+    )
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()
     return 0

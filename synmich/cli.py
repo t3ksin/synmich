@@ -1,6 +1,8 @@
 """synmich CLI — main entry point."""
 
 import argparse
+from collections import deque
+import os
 import sys
 from pathlib import Path
 from typing import List, Optional
@@ -44,6 +46,37 @@ from synmich.commands.doctor import cmd_doctor
 from synmich.commands.stats import cmd_stats
 from synmich.commands.checkpoints import add_subcommands as add_checkpoints_subcommands
 from synmich.logging_setup import setup_logging
+
+
+def _normalize_url(url: str) -> str:
+    u = (url or "").strip().rstrip("/")
+    if u and "://" not in u:
+        u = "http://" + u
+    return u
+
+
+def _configure_utf8_stdio() -> None:
+    """Avoid cp1252 UnicodeEncodeError on Windows consoles and redirected pipes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _close_sessions(sessions: Optional[List[UserSession]]) -> None:
+    for s in sessions or []:
+        try:
+            s.syno.logout()
+        except Exception:  # noqa: BLE001
+            pass
+        if getattr(s, "immich", None) is not None:
+            try:
+                s.immich.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _default_migrate_args() -> argparse.Namespace:
@@ -116,7 +149,7 @@ def cmd_takeout(args) -> int:
         error("No config found. Run 'synmich init' or configure Immich in 'synmich web'.")
         return 1
 
-    immich_url = (config.get("immich", {}).get("url") or "").strip()
+    immich_url = _normalize_url(config.get("immich", {}).get("url") or "")
     if not immich_url:
         error("immich.url is missing in config.")
         return 1
@@ -161,6 +194,7 @@ def cmd_takeout(args) -> int:
             me = immich.me()
             success(f"Connected to Immich as {me.get('email') or target_user}")
         except Exception as e:
+            immich.close()
             error(f"Immich connection failed: {e}")
             return 1
 
@@ -172,7 +206,10 @@ def cmd_takeout(args) -> int:
             (u for u in users if (u.get("name") or u.get("syno_username")) == target_name),
             None,
         )
-        if tu and tu.get("immich_api_key") and not args.dry_run:
+        if not tu or not tu.get("immich_api_key"):
+            warn(f"Share target '{target_name}' not found or missing Immich API key — skipping.")
+            continue
+        if not args.dry_run:
             tc = ImmichClient(immich_url, tu["immich_api_key"], max_retries=2)
             try:
                 tme = tc.me()
@@ -183,6 +220,7 @@ def cmd_takeout(args) -> int:
             finally:
                 tc.close()
 
+    share_role = (config.get("migration") or {}).get("share_role", "editor")
     stats = MigrationStats()
     stats.start_time = _time.time()
     control = MigrationControl()
@@ -203,6 +241,7 @@ def cmd_takeout(args) -> int:
             dry_run=args.dry_run,
             retry_failed_only=args.retry_failed,
             share_with=share_targets,
+            share_role=share_role,
         )
         try:
             summary = mig.run()
@@ -211,6 +250,7 @@ def cmd_takeout(args) -> int:
             interrupted = True
             warn("Interrupted by user — progress saved in SQLite checkpoint.")
     finally:
+        immich.close()
         cp.close()
 
     console.print()
@@ -248,7 +288,9 @@ def cmd_takeout(args) -> int:
             padding=(1, 3),
         ))
     console.print()
-    return 0
+    if interrupted:
+        return 130
+    return 1 if stats.failed else 0
 
 
 def cmd_folder(args) -> int:
@@ -261,7 +303,7 @@ def cmd_folder(args) -> int:
     if not config:
         error("No config found. Run 'synmich init' or configure Immich in 'synmich web'.")
         return 1
-    immich_url = (config.get("immich", {}).get("url") or "").strip()
+    immich_url = _normalize_url(config.get("immich", {}).get("url") or "")
     if not immich_url:
         error("immich.url is missing in config.")
         return 1
@@ -299,6 +341,7 @@ def cmd_folder(args) -> int:
             me = immich.me()
             success(f"Connected to Immich as {me.get('email') or target_user}")
         except Exception as e:
+            immich.close()
             error(f"Immich connection failed: {e}")
             return 1
 
@@ -310,7 +353,10 @@ def cmd_folder(args) -> int:
             (u for u in users if (u.get("name") or u.get("syno_username")) == target_name),
             None,
         )
-        if tu and tu.get("immich_api_key") and not args.dry_run:
+        if not tu or not tu.get("immich_api_key"):
+            warn(f"Share target '{target_name}' not found or missing Immich API key — skipping.")
+            continue
+        if not args.dry_run:
             tc = ImmichClient(immich_url, tu["immich_api_key"], max_retries=2)
             try:
                 tme = tc.me()
@@ -321,6 +367,7 @@ def cmd_folder(args) -> int:
             finally:
                 tc.close()
 
+    share_role = (config.get("migration") or {}).get("share_role", "editor")
     stats = MigrationStats()
     stats.start_time = _time.time()
     control = MigrationControl()
@@ -340,6 +387,7 @@ def cmd_folder(args) -> int:
             dry_run=args.dry_run,
             retry_failed_only=args.retry_failed,
             share_with=share_targets,
+            share_role=share_role,
         )
         try:
             summary = mig.run()
@@ -348,6 +396,7 @@ def cmd_folder(args) -> int:
             interrupted = True
             warn("Interrupted by user — progress saved in SQLite checkpoint.")
     finally:
+        immich.close()
         cp.close()
 
     console.print()
@@ -382,7 +431,9 @@ def cmd_folder(args) -> int:
             padding=(1, 3),
         ))
     console.print()
-    return 0
+    if interrupted:
+        return 130
+    return 1 if stats.failed else 0
 
 
 def cmd_sync(args) -> int:
@@ -426,19 +477,19 @@ def _build_sessions(
 ) -> Optional[List[UserSession]]:
     """Login Synology + Immich pour chaque user."""
 
-    syno_url = config["synology"]["url"]
-    verify_ssl = config["synology"].get(
+    syno_url = _normalize_url(config.get("synology", {}).get("url") or "")
+    verify_ssl = config.get("synology", {}).get(
         "verify_ssl", False
     )
-    immich_url = config["immich"]["url"]
+    immich_url = _normalize_url(config.get("immich", {}).get("url") or "")
     exec_cfg = config.get("execution", {})
     max_retries = int(exec_cfg.get("max_retries", 5))
     backoff = int(
         exec_cfg.get("retry_backoff_seconds", 3)
     )
 
-    sessions = []
-    for u in config["users"]:
+    sessions: List[UserSession] = []
+    for u in config.get("users", []):
         info(f"Login Synology: {u['name']}...")
         syno = SynologyClient(
             syno_url,
@@ -450,12 +501,16 @@ def _build_sessions(
             u["syno_username"], u["syno_password"]
         )
         if not ok:
+            syno.logout()
+            _close_sessions(sessions)
             error(f"Synology login failed: {u['name']}")
             return None
 
         try:
             syno_id = syno.me()
         except Exception as e:
+            syno.logout()
+            _close_sessions(sessions)
             error(f"syno.me() failed: {e}")
             return None
 
@@ -464,9 +519,7 @@ def _build_sessions(
                 f"{u['name']}: syno_user_id unavailable, "
                 f"using fallback index"
             )
-            syno_id = (
-                len(sessions) + 1
-            )  # fallback simple
+            syno_id = len(sessions) + 1
 
         success(
             f"  ✓ {u['name']} → syno_id={syno_id}"
@@ -481,6 +534,9 @@ def _build_sessions(
         try:
             me = immich.me()
         except Exception as e:
+            immich.close()
+            syno.logout()
+            _close_sessions(sessions)
             error(f"Immich /me failed for {u['name']}: {e}")
             return None
         success(
@@ -530,8 +586,11 @@ def cmd_migrate(args) -> int:
         config["execution"]["workers"] = args.workers
 
     if args.reset:
-        cp = Checkpoint(config=config)
-        cp.reset()
+        cp_reset = Checkpoint(config=config)
+        try:
+            cp_reset.reset()
+        finally:
+            cp_reset.close()
         success("Checkpoint reset")
 
     print_section("Connection")
@@ -540,149 +599,146 @@ def cmd_migrate(args) -> int:
     if not sessions:
         return 1
 
-    # === "What" axis: which albums to migrate (all | select) ===
-    # `--select` opens the per-user album picker (tabs, same grouping as the
-    # GUI) and remembers the choice; `--all-albums` forces all. Without a flag,
-    # the config's albums_mode is used (default "all").
-    albums_mode = config.get("migration", {}).get("albums_mode", "all")
-    if args.select:
-        albums_mode = "select"
-    if args.all_albums:
-        albums_mode = "all"
-    config.setdefault("migration", {})["albums_mode"] = albums_mode
+    checkpoint: Optional[Checkpoint] = None
+    try:
+        albums_mode = config.get("migration", {}).get("albums_mode", "all")
+        if args.select:
+            albums_mode = "select"
+        if args.all_albums:
+            albums_mode = "all"
+        config.setdefault("migration", {})["albums_mode"] = albums_mode
 
-    if albums_mode == "select":
-        from synmich.ui.album_selector import select_albums
-        preselected = set(config["migration"].get("selected_albums") or [])
-        # Re-open the picker on --select, or if nothing's chosen yet; otherwise
-        # reuse the saved selection (handy for automated / repeated runs).
-        if args.select or not preselected:
-            chosen = select_albums(sessions, preselected=preselected)
-            if chosen is None:
-                warn("Selection cancelled - migration aborted.")
-                return 0
-            config["migration"]["selected_albums"] = sorted(chosen)
-            save_config(config)
-            if chosen:
-                success(f"{len(chosen)} album(s) selected - selection saved.")
+        if albums_mode == "select":
+            from synmich.ui.album_selector import select_albums
+            preselected = set(config["migration"].get("selected_albums") or [])
+            if args.select or not preselected:
+                chosen = select_albums(sessions, preselected=preselected)
+                if chosen is None:
+                    warn("Selection cancelled - migration aborted.")
+                    return 0
+                config["migration"]["selected_albums"] = sorted(chosen)
+                save_config(config)
+                if chosen:
+                    success(f"{len(chosen)} album(s) selected - selection saved.")
+                else:
+                    warn("No album selected - nothing to migrate.")
             else:
-                warn("No album selected - nothing to migrate.")
-        else:
-            muted(
-                f"  Using the saved selection: {len(preselected)} album(s) "
-                f"(run with --select to change it)."
-            )
-
-    if args.dry_run:
-        print_section("Migration (DRY RUN)")
-        info(
-            "Dry run mode: no files will be downloaded, "
-            "no albums will be created, no assets will be "
-            "uploaded to Immich."
-        )
-    else:
-        print_section("Migration")
-
-    stats = MigrationStats()
-    control = MigrationControl()
-    checkpoint = Checkpoint(config=config)
-
-    setup_logging(
-        verbose=config.get("execution", {}).get(
-            "verbose", False
-        )
-        or args.verbose
-    )
-
-    migrator = Migrator(
-        config=config,
-        sessions=sessions,
-        checkpoint=checkpoint,
-        stats=stats,
-        control=control,
-        dry_run=args.dry_run,
-        retry_failed_only=getattr(args, "retry_failed", False),
-        sync_mode=getattr(args, "sync", False),
-    )
-
-    # If --no-tui or --dry-run: run without dashboard
-    if args.no_tui or args.dry_run:
-        import time
-        stats.start_time = time.time()
-        interrupted = False
-        try:
-            migrator.run()
-        except KeyboardInterrupt:
-            control.stop()
-            interrupted = True
-            warn("Interrupted by user")
-        s = stats
-        elapsed = int(s.elapsed_seconds())
-        console.print()
-        if args.dry_run:
-            console.print(Panel(
-                f"[bold]Albums concerned:[/] {s.albums_done}\n"
-                f"[bold]Photos that would be migrated:[/] {s.uploaded}",
-                title="[bold yellow]🔎  DRY RUN COMPLETE[/]",
-                subtitle="[dim]nothing downloaded, nothing sent to Immich[/]",
-                border_style="yellow",
-                padding=(1, 3),
-            ))
-        else:
-            ok = s.failed == 0 and not interrupted
-            body = (
-                f"[bold]Albums migrated :[/] {s.albums_done}\n"
-                f"[bold]Photos uploaded :[/] [green]{s.uploaded}[/]\n"
-                + (
-                    f"[bold]Linked existing :[/] [cyan]{s.linked}[/]\n"
-                    if s.linked
-                    else ""
+                muted(
+                    f"  Using the saved selection: {len(preselected)} album(s) "
+                    f"(run with --select to change it)."
                 )
-                + f"[bold]Duplicates      :[/] {s.duplicate}\n"
-                f"[bold]Failed          :[/] "
-                + (f"[red]{s.failed}[/]" if s.failed else "0")
+
+        if args.dry_run:
+            print_section("Migration (DRY RUN)")
+            info(
+                "Dry run mode: no files will be downloaded, "
+                "no albums will be created, no assets will be "
+                "uploaded to Immich."
             )
-            if elapsed:
-                body += f"\n[bold]Duration        :[/] {elapsed}s"
-            if interrupted:
-                title = "[bold yellow]⏸  MIGRATION INTERRUPTED[/]"
-                border = "yellow"
-            elif ok:
-                title = "[bold green]✅  MIGRATION COMPLETE[/]"
-                border = "green"
-            else:
-                title = "[bold yellow]⚠  MIGRATION COMPLETE (with failures)[/]"
-                border = "yellow"
-            console.print(Panel(
-                body, title=title, border_style=border, padding=(1, 3)
-            ))
-        console.print()
-        return 0
+        else:
+            print_section("Migration")
 
-    # Confirmation screen (recap + "Confirm migration" button) before the
-    # real run. The --no-tui / --dry-run paths already returned above.
-    # Skipped with --yes or when stdin is not a TTY.
-    if not getattr(args, "yes", False) and sys.stdin.isatty():
-        from synmich.ui.confirm import (
-            confirm_migration,
-            build_migration_summary,
+        stats = MigrationStats()
+        control = MigrationControl()
+        checkpoint = Checkpoint(config=config)
+
+        setup_logging(
+            verbose=config.get("execution", {}).get(
+                "verbose", False
+            )
+            or args.verbose
         )
-        if not confirm_migration(
-            build_migration_summary(sessions, config)
-        ):
-            warn("Migration cancelled.")
-            return 0
 
-    # Otherwise: Textual dashboard
-    from synmich.ui.dashboard import MigrationApp
+        migrator = Migrator(
+            config=config,
+            sessions=sessions,
+            checkpoint=checkpoint,
+            stats=stats,
+            control=control,
+            dry_run=args.dry_run,
+            retry_failed_only=getattr(args, "retry_failed", False),
+            sync_mode=getattr(args, "sync", False),
+        )
 
-    app = MigrationApp(
-        stats=stats,
-        control=control,
-        migrate_callable=migrator.run,
-    )
-    app.run()
-    return 0
+        if args.no_tui or args.dry_run:
+            import time
+            stats.start_time = time.time()
+            interrupted = False
+            try:
+                migrator.run()
+            except KeyboardInterrupt:
+                control.stop()
+                interrupted = True
+                warn("Interrupted by user")
+            s = stats
+            elapsed = int(s.elapsed_seconds())
+            console.print()
+            if args.dry_run:
+                console.print(Panel(
+                    f"[bold]Albums concerned:[/] {s.albums_done}\n"
+                    f"[bold]Photos that would be migrated:[/] {s.uploaded}",
+                    title="[bold yellow]🔎  DRY RUN COMPLETE[/]",
+                    subtitle="[dim]nothing downloaded, nothing sent to Immich[/]",
+                    border_style="yellow",
+                    padding=(1, 3),
+                ))
+            else:
+                ok = s.failed == 0 and not interrupted
+                body = (
+                    f"[bold]Albums migrated :[/] {s.albums_done}\n"
+                    f"[bold]Photos uploaded :[/] [green]{s.uploaded}[/]\n"
+                    + (
+                        f"[bold]Linked existing :[/] [cyan]{s.linked}[/]\n"
+                        if s.linked
+                        else ""
+                    )
+                    + f"[bold]Duplicates      :[/] {s.duplicate}\n"
+                    f"[bold]Failed          :[/] "
+                    + (f"[red]{s.failed}[/]" if s.failed else "0")
+                )
+                if elapsed:
+                    body += f"\n[bold]Duration        :[/] {elapsed}s"
+                if interrupted:
+                    title = "[bold yellow]⏸  MIGRATION INTERRUPTED[/]"
+                    border = "yellow"
+                elif ok:
+                    title = "[bold green]✅  MIGRATION COMPLETE[/]"
+                    border = "green"
+                else:
+                    title = "[bold yellow]⚠  MIGRATION COMPLETE (with failures)[/]"
+                    border = "yellow"
+                console.print(Panel(
+                    body, title=title, border_style=border, padding=(1, 3)
+                ))
+            console.print()
+            if interrupted:
+                return 130
+            return 1 if s.failed else 0
+
+        if not getattr(args, "yes", False) and sys.stdin.isatty():
+            from synmich.ui.confirm import (
+                confirm_migration,
+                build_migration_summary,
+            )
+            if not confirm_migration(
+                build_migration_summary(sessions, config)
+            ):
+                warn("Migration cancelled.")
+                return 0
+
+        from synmich.ui.dashboard import MigrationApp
+
+        app = MigrationApp(
+            stats=stats,
+            control=control,
+            migrate_callable=migrator.run,
+        )
+        app.run()
+        return 1 if stats.failed else 0
+    finally:
+        _close_sessions(sessions)
+        if checkpoint is not None:
+            checkpoint.close()
 
 
 def cmd_users(args) -> int:
@@ -703,36 +759,42 @@ def cmd_users(args) -> int:
     table.add_column("Synology status")
     table.add_column("Immich status")
 
-    syno_url = config["synology"]["url"]
-    verify_ssl = config["synology"].get(
+    syno_url = _normalize_url(config.get("synology", {}).get("url") or "")
+    verify_ssl = config.get("synology", {}).get(
         "verify_ssl", False
     )
-    immich_url = config["immich"]["url"]
+    immich_url = _normalize_url(config.get("immich", {}).get("url") or "")
 
-    for u in config["users"]:
-        syno = SynologyClient(syno_url, verify_ssl=verify_ssl)
-        syno_status = (
-            "[green]✓[/]"
-            if syno.login(
-                u["syno_username"], u["syno_password"]
-            )
-            else "[red]✗[/]"
-        )
-        if "✓" in syno_status:
+    for u in config.get("users", []):
+        uname = u.get("name") or u.get("syno_username") or "?"
+        syno_user = u.get("syno_username", "")
+        syno_pass = u.get("syno_password", "")
+        if syno_url and syno_user and syno_pass:
+            syno = SynologyClient(syno_url, verify_ssl=verify_ssl)
+            if syno.login(syno_user, syno_pass):
+                syno_status = "[green]✓[/]"
+            else:
+                syno_status = "[red]✗[/]"
             syno.logout()
+        else:
+            syno_status = "[dim]n/a[/]"
 
-        immich = ImmichClient(
-            immich_url, u["immich_api_key"]
-        )
-        try:
-            immich.me()
-            imm_status = "[green]✓[/]"
-        except Exception:
-            imm_status = "[red]✗[/]"
+        api_key = u.get("immich_api_key", "")
+        if immich_url and api_key:
+            immich = ImmichClient(immich_url, api_key)
+            try:
+                immich.me()
+                imm_status = "[green]✓[/]"
+            except Exception:
+                imm_status = "[red]✗[/]"
+            finally:
+                immich.close()
+        else:
+            imm_status = "[dim]n/a[/]"
 
         table.add_row(
-            u["name"],
-            u["syno_username"],
+            uname,
+            syno_user or "—",
             syno_status,
             imm_status,
         )
@@ -749,30 +811,37 @@ def cmd_albums(args) -> int:
         error("No config.")
         return 1
 
-    syno_url = config["synology"]["url"]
-    verify_ssl = config["synology"].get(
+    syno_url = _normalize_url(config.get("synology", {}).get("url") or "")
+    if not syno_url:
+        error("synology.url is not configured.")
+        return 1
+    verify_ssl = config.get("synology", {}).get(
         "verify_ssl", False
     )
 
     all_albums = {}
-    for u in config["users"]:
+    for u in config.get("users", []):
+        uname = u.get("name") or u.get("syno_username") or "?"
+        syno_user = u.get("syno_username", "")
+        syno_pass = u.get("syno_password", "")
+        if not syno_user or not syno_pass:
+            continue
         syno = SynologyClient(syno_url, verify_ssl=verify_ssl)
-        if not syno.login(
-            u["syno_username"], u["syno_password"]
-        ):
-            warn(f"Skipped {u['name']}: login failed")
+        if not syno.login(syno_user, syno_pass):
+            syno.logout()
+            warn(f"Skipped {uname}: login failed")
             continue
         try:
             albums = syno.list_albums()
         except Exception as e:
-            warn(f"{u['name']}: {e}")
+            warn(f"{uname}: {e}")
             syno.logout()
             continue
 
         for a in albums:
             pp = (
                 a.get("passphrase")
-                or f"local-{u['name']}-{a['id']}"
+                or f"local-{uname}-{a['id']}"
             )
             if pp not in all_albums:
                 all_albums[pp] = {
@@ -785,11 +854,11 @@ def cmd_albums(args) -> int:
                         .get("owner", {})
                         .get("name", "?")
                     ),
-                    "visible_by": [u["name"]],
+                    "visible_by": [uname],
                 }
             else:
                 all_albums[pp]["visible_by"].append(
-                    u["name"]
+                    uname
                 )
         syno.logout()
 
@@ -870,7 +939,10 @@ def cmd_verify(args) -> int:
         )
         return 0
 
-    immich_url = config["immich"]["url"]
+    immich_url = _normalize_url(config.get("immich", {}).get("url") or "")
+    if not immich_url:
+        error("immich.url is not configured.")
+        return 1
 
     table = Table(
         title="Verification",
@@ -880,26 +952,32 @@ def cmd_verify(args) -> int:
     table.add_column("Immich albums", justify="right")
     table.add_column("Immich assets", justify="right")
 
-    for u in config["users"]:
-        immich = ImmichClient(
-            immich_url, u["immich_api_key"]
-        )
+    for u in config.get("users", []):
+        uname = u.get("name") or u.get("syno_username") or "?"
+        api_key = u.get("immich_api_key", "")
+        if not api_key:
+            continue
+        immich = ImmichClient(immich_url, api_key)
         try:
             albums = immich.list_albums()
-            assets = immich.search_assets(size=1)
+            stats_data = immich.asset_statistics()
+            if isinstance(stats_data, dict) and stats_data.get("total") is not None:
+                total_assets = int(stats_data["total"])
+            else:
+                assets = immich.search_assets(size=1)
+                total_assets = assets.get("assets", {}).get("total", 0)
         except Exception as e:
-            warn(f"{u['name']}: {e}")
+            warn(f"{uname}: {e}")
             continue
+        finally:
+            immich.close()
 
         total_album_assets = sum(
             a.get("assetCount", 0) for a in albums
         )
-        total_assets = (
-            assets.get("assets", {}).get("total", 0)
-        )
 
         table.add_row(
-            u["name"],
+            uname,
             f"{len(albums)} ({total_album_assets} in albums)",
             str(total_assets),
         )
@@ -914,26 +992,29 @@ def cmd_logs(args) -> int:
     if not log_file.exists():
         warn("No log file yet.")
         return 1
-    with open(log_file, encoding="utf-8") as f:
-        lines = f.readlines()
-    tail = lines[-args.lines :]
+    if args.lines <= 0:
+        return 0
+    with open(log_file, encoding="utf-8", errors="replace") as f:
+        tail = deque(f, maxlen=args.lines)
     for ln in tail:
-        console.print(ln.rstrip())
+        console.print(ln.rstrip(), markup=False)
     return 0
 
 
 def cmd_reset(args) -> int:
     """synmich reset — Reset checkpoint."""
     config = load_config()
-    if config:
-        Checkpoint(config=config).reset()
-    else:
-        Checkpoint(path=get_checkpoint_file()).reset()
+    cp = Checkpoint(config=config) if config else Checkpoint(path=get_checkpoint_file())
+    try:
+        cp.reset()
+    finally:
+        cp.close()
     success("Checkpoint reset")
     return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         prog="synmich",
         description=(
@@ -964,7 +1045,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_web.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
     p_web.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
     p_web.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
-    p_web.add_argument("--password", default=None, help="Optional access password")
+    p_web.add_argument(
+        "--password",
+        default=None,
+        help="Optional access password (prefer SYNMICH_PASSWORD env var to avoid shell/ps exposure)",
+    )
     p_web.set_defaults(func=cmd_web)
 
     # gui (alias to web in v3.0.0; --legacy-tk opens old CustomTkinter UI)

@@ -103,30 +103,51 @@ class SynologyKeepalive:
             log.error("Synology keepalive error: %s", e)
 
     def _ping(self) -> bool:
-        """Lightweight ping to check the session."""
+        """Lightweight authenticated ping using the active Synology session."""
         try:
-            r = requests.get(
-                f"{self.client.base_url}/webapi/entry.cgi",
-                params={
-                    "api": "SYNO.Foto.Browse.Album",
-                    "method": "count",
-                    "version": "5",
-                    "_sid": self.client.sid,
-                },
-                verify=self.client.verify_ssl,
-                timeout=10,
-            )
+            lock = getattr(self.client, "_lock", None)
+            if lock:
+                with lock:
+                    sess = self.client.session
+                    sid = self.client.sid
+                    if not sess or not sid:
+                        return False
+                    r = sess.get(
+                        f"{self.client.base_url}/webapi/entry.cgi",
+                        params={
+                            "api": "SYNO.Foto.Browse.Item",
+                            "method": "count",
+                            "version": "1",
+                            "_sid": sid,
+                        },
+                        verify=self.client.verify_ssl,
+                        timeout=10,
+                    )
+            else:
+                if not self.client.session or not self.client.sid:
+                    return False
+                r = self.client.session.get(
+                    f"{self.client.base_url}/webapi/entry.cgi",
+                    params={
+                        "api": "SYNO.Foto.Browse.Item",
+                        "method": "count",
+                        "version": "1",
+                        "_sid": self.client.sid,
+                    },
+                    verify=self.client.verify_ssl,
+                    timeout=10,
+                )
             data = r.json()
             return bool(data.get("success"))
         except Exception:
             return False
 
     def _relogin(self) -> None:
-        """Reconnect via device_token (silent, no OTP)."""
+        """Reconnect via device_token (silent, no OTP) and close old session."""
         from synmich.core.synology_auth import login_with_2fa
 
+        new_session = requests.Session()
         try:
-            new_session = requests.Session()
             new_sid = login_with_2fa(
                 session=new_session,
                 base_url=self.client.base_url,
@@ -135,17 +156,36 @@ class SynologyKeepalive:
                 verify_ssl=self.client.verify_ssl,
                 otp_provider=None,  # Must work without OTP via device_token
             )
-            # Swap both SID and session so cookies match the new login.
-            lock = getattr(self.client, "_lock", None)
-            if lock:
-                with lock:
-                    self.client.session = new_session
-                    self.client.sid = new_sid
-            else:
-                self.client.session = new_session
-                self.client.sid = new_sid
-            log.info("Synology re-login OK, new SID acquired")
         except Exception as e:
+            new_session.close()
             log.error(
                 "Synology re-login FAILED: %s — migration may halt soon", e
             )
+            return
+
+        # Swap both SID and session cleanly, closing the replaced Session.
+        # Abort if keepalive was stopped or client already logged out while reconnecting.
+        old_session = None
+        lock = getattr(self.client, "_lock", None)
+        if lock:
+            with lock:
+                if self._stop_event.is_set() or self.client.session is None:
+                    new_session.close()
+                    return
+                old_session = self.client.session
+                self.client.session = new_session
+                self.client.sid = new_sid
+        else:
+            if self._stop_event.is_set() or self.client.session is None:
+                new_session.close()
+                return
+            old_session = self.client.session
+            self.client.session = new_session
+            self.client.sid = new_sid
+
+        if old_session is not None:
+            try:
+                old_session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        log.info("Synology re-login OK, new SID acquired")

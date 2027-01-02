@@ -8,8 +8,14 @@ services:
     ports:
       - "8080:8080"
     environment:
-      # Recommended when exposing Synmich on your LAN:
-      # SYNMICH_PASSWORD: "choose-a-strong-password"
+      # Auth is ALWAYS enforced when listening on 0.0.0.0 (Docker/LAN).
+      # Set a stable password here; if omitted, a random password is generated
+      # on every container start and printed to `docker logs synmich`.
+      SYNMICH_PASSWORD: "${SYNMICH_PASSWORD:-}"
+      # Optional: auto-run incremental Synology -> Immich sync every N hours
+      # SYNMICH_SYNC_INTERVAL_HOURS: "24"
+      # Confine the Web UI folder browser & Takeout/Folder/Backup paths:
+      SYNMICH_ALLOWED_ROOTS: "/data:/takeout:/config"
       TZ: Europe/Zurich
     volumes:
       - ./config:/config

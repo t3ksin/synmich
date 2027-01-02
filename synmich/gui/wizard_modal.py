@@ -52,8 +52,12 @@ class FirstLaunchWizard(ctk.CTkToplevel):
         return e
 
     def _save(self):
-        self.cfg.setdefault("synology", {})["url"] = self.e_syno.get().strip()
-        self.cfg.setdefault("immich", {})["url"] = self.e_immich.get().strip()
+        self.cfg.setdefault("synology", {})["url"] = W.normalize_url(
+            self.e_syno.get().strip()
+        )
+        self.cfg.setdefault("immich", {})["url"] = W.normalize_url(
+            self.e_immich.get().strip()
+        )
         self.cfg["users"] = [{
             "name": self.e_name.get().strip() or "Me",
             "syno_username": self.e_suser.get().strip(),

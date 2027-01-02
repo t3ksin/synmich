@@ -20,6 +20,7 @@ from synmich.core.synology_auth import (
     OTPRequired,
     LoginFailed,
 )
+from synmich.logging_setup import redact_secrets
 
 import urllib3
 
@@ -28,6 +29,35 @@ urllib3.disable_warnings()
 log = logging.getLogger("synmich")
 
 _DOWNLOAD_CHUNK_SIZE = 1024 * 1024
+_OVERLOAD_STATUS_CODES = {429, 502, 503, 504}
+_SESSION_EXPIRED_CODES = {106, 107, 119}
+_WIN_RESERVED_STEMS = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def _safe_local_filename(name: str, fallback: str = "item") -> str:
+    """Sanitize a remote NAS filename for safe local disk storage across OSes."""
+    raw = str(name or "").replace("\\", "/").split("/")[-1]
+    bad = '\\/:*?"<>|'
+    p = Path(raw)
+    ext = "".join(
+        c for c in p.suffix if c not in bad and c not in "\r\n\t" and c.isprintable()
+    )[:20]
+    stem_src = p.stem if ext else raw
+    stem = "".join(
+        " " if c in "\r\n\t" else c
+        for c in stem_src
+        if c not in bad and (c.isprintable() or c in "\r\n\t")
+    ).strip().rstrip(" .")
+    stem = stem[: max(1, 180 - len(ext))].rstrip(" .")
+    if not stem or stem in (".", ".."):
+        stem = fallback
+    if stem.split(".", 1)[0].upper() in _WIN_RESERVED_STEMS:
+        stem = f"_{stem}"
+    return f"{stem}{ext}"
 
 
 class SynologyError(Exception):
@@ -162,7 +192,7 @@ def extract_live_bundle(
     for info in zf.infolist():
         if info.is_dir() or info.file_size <= 0:
             continue
-        name = Path(info.filename).name
+        name = _safe_local_filename(info.filename, fallback="live")
         if not name or name.startswith("."):
             continue
         ext = Path(name).suffix.lower()
@@ -223,11 +253,45 @@ class SynologyClient:
         # Lock to serialize HTTP requests on the same Session
         # (requests.Session is NOT thread-safe).
         self._lock = threading.Lock()
+        self._relogin_lock = threading.Lock()
         # Max supported API versions, queried once per API via SYNO.API.Info.
         self._api_versions: Dict[str, int] = {}
         self._download_pool = SessionPool()
         self._throttle = AdaptiveThrottle(enabled=retry_backoff_s > 0)
         self._supports_desc_additional: bool = True
+
+    def _try_relogin(self) -> bool:
+        """Silently re-authenticate with saved device_token when SID expires (code 119)."""
+        username = self.username
+        password = getattr(self, "_password", None)
+        if not username or not password:
+            return False
+        with self._relogin_lock:
+            new_session = requests.Session()
+            try:
+                new_sid = login_with_2fa(
+                    session=new_session,
+                    base_url=self.base_url,
+                    username=username,
+                    password=password,
+                    verify_ssl=self.verify_ssl,
+                    otp_provider=None,
+                )
+            except Exception as e:  # noqa: BLE001
+                new_session.close()
+                log.warning("Synology silent re-login failed: %s", redact_secrets(str(e)))
+                return False
+            with self._lock:
+                old_session = self.session
+                self.session = new_session
+                self.sid = new_sid
+            if old_session is not None:
+                try:
+                    old_session.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            log.info("Synology session refreshed automatically for %s", username)
+            return True
 
     def close_downloads(self) -> None:
         self._download_pool.close()
@@ -348,29 +412,60 @@ class SynologyClient:
         extra: Optional[Dict[str, Any]] = None,
         stream: bool = False,
     ):
-        if not self.sid or not self.session:
-            raise SynologyError("Not logged in")
-        params = {
-            "api": api,
-            "method": method,
-            "version": version,
-            "_sid": self.sid,
-        }
-        if extra:
-            params.update(extra)
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, self.max_retries + 1):
+            if attempt == 1:
+                self._throttle.before_request()
+            try:
+                with self._lock:
+                    if not self.sid or not self.session:
+                        raise SynologyError("Not logged in")
+                    params = {
+                        "api": api,
+                        "method": method,
+                        "version": version,
+                        "_sid": self.sid,
+                    }
+                    if extra:
+                        params.update(extra)
+                    r = self.session.get(
+                        f"{self.base_url}/webapi/entry.cgi",
+                        params=params,
+                        verify=self.verify_ssl,
+                        timeout=self.timeout,
+                        stream=stream,
+                    )
+            except (requests.exceptions.RequestException, ConnectionError) as e:
+                last_exc = e
+                if attempt < self.max_retries:
+                    time.sleep(self._retry_delay(attempt))
+                    continue
+                raise SynologyError(
+                    f"{api}.{method}: network error: {redact_secrets(str(e))}"
+                ) from e
 
-        def _do():
-            # Serialize requests on the same Session (not thread-safe)
-            with self._lock:
-                return self.session.get(
-                    f"{self.base_url}/webapi/entry.cgi",
-                    params=params,
-                    verify=self.verify_ssl,
-                timeout=self.timeout,
-                stream=stream,
-            )
+            if r.status_code in _OVERLOAD_STATUS_CODES:
+                status = r.status_code
+                retry_after = r.headers.get("Retry-After")
+                r.close()
+                self._throttle.on_overload(status)
+                if attempt < self.max_retries:
+                    time.sleep(
+                        self._retry_delay(
+                            attempt, status_code=status, retry_after=retry_after
+                        )
+                    )
+                    continue
+                raise SynologyError(f"{api}.{method}: HTTP {status}")
 
-        return self._retry(_do)
+            self._throttle.on_success()
+            return r
+
+        if last_exc is not None:
+            raise SynologyError(
+                f"{api}.{method}: {redact_secrets(str(last_exc))}"
+            ) from last_exc
+        raise SynologyError(f"{api}.{method}: request failed")
 
     def _best_version(self, api: str, known_max: int) -> int:
         """Highest API version this NAS supports for `api`, capped at
@@ -435,18 +530,22 @@ class SynologyClient:
         """GET an API and return its inner `data` object, raising on errors.
 
         The Synology web API always answers HTTP 200 and signals failures
-        via `success:false` in the body. Ignoring that flag made failures
-        (e.g. an unsupported API version) look like empty results.
+        via `success:false` in the body. Automatically re-authenticates once
+        if the session SID expired (error 106/107/119).
         """
-        r = self._api_get(api, method, version, extra)
-        try:
-            payload = r.json()
-        except ValueError as e:
-            raise SynologyError(f"{api}.{method}: invalid JSON: {e}") from e
-        if not payload.get("success"):
+        for auth_attempt in range(2):
+            r = self._api_get(api, method, version, extra)
+            try:
+                payload = r.json()
+            except ValueError as e:
+                raise SynologyError(f"{api}.{method}: invalid JSON: {e}") from e
+            if payload.get("success"):
+                return payload.get("data") or {}
             code = (payload.get("error") or {}).get("code")
+            if code in _SESSION_EXPIRED_CODES and auth_attempt == 0 and self._try_relogin():
+                continue
             raise SynologyError(f"{api}.{method}: API error {code}")
-        return payload.get("data") or {}
+        raise SynologyError(f"{api}.{method}: session expired")
 
     def me(self) -> Optional[int]:
         """Return the syno_user_id of the logged-in user (cached).
@@ -640,12 +739,8 @@ class SynologyClient:
         folder.mkdir(parents=True, exist_ok=True)
         original_filename = item["filename"]
         item_id = item["id"]
-        # Prefix filename with item_id to avoid collisions when two items
-        # share the same filename (very common on Synology shared albums
-        # where photos can have generic names like IMG_xxxx.HEIC).
-        # The original name is preserved in the upload via the
-        # filename passed to Immich, this is only for local storage.
-        filepath = folder / f"{item_id}_{original_filename}"
+        safe_orig = _safe_local_filename(original_filename, fallback="photo")
+        filepath = folder / f"{item_id}_{safe_orig}"
 
         explicit_unit = unit_id is not None
         if unit_id is None:
@@ -656,36 +751,34 @@ class SynologyClient:
             else "SYNO.Foto.Download"
         )
 
-        with self._lock:
-            sid = self.sid
-            cookie_dict = {}
-            if self.session is not None:
-                cookie_dict = requests.utils.dict_from_cookiejar(
-                    self.session.cookies
-                )
-
-        if not sid:
-            log.warning("Download skipped %s: not logged in", original_filename)
-            return None
-
-        params = {
-            "api": download_api,
-            "method": "download",
-            "version": "1",
-            "unit_id": json.dumps([unit_id]),
-            "cache_key": cache_key,
-            "_sid": sid,
-        }
-        if item.get("_synmich_album_id") is not None:
-            params.update(version="2", album_id=item["_synmich_album_id"])
-
-        if _by_item_id:
-            params.pop("unit_id")
-            params.pop("cache_key")
-            params["item_id"] = json.dumps([item_id])
-
         last_error = None
         for attempt in range(1, self.max_retries + 1):
+            with self._lock:
+                sid = self.sid
+                cookie_dict = (
+                    requests.utils.dict_from_cookiejar(self.session.cookies)
+                    if self.session is not None
+                    else {}
+                )
+            if not sid:
+                log.warning("Download skipped %s: not logged in", original_filename)
+                return None
+
+            params = {
+                "api": download_api,
+                "method": "download",
+                "version": "1",
+                "unit_id": json.dumps([unit_id]),
+                "cache_key": cache_key,
+                "_sid": sid,
+            }
+            if item.get("_synmich_album_id") is not None:
+                params.update(version="2", album_id=item["_synmich_album_id"])
+            if _by_item_id:
+                params.pop("unit_id")
+                params.pop("cache_key")
+                params["item_id"] = json.dumps([item_id])
+
             if attempt == 1:
                 self._throttle.before_request()
             sess = self._download_pool.acquire()
@@ -704,7 +797,7 @@ class SynologyClient:
                 requests.exceptions.RequestException,
                 ConnectionError,
             ) as e:
-                last_error = f"network: {e}"
+                last_error = f"network: {redact_secrets(str(e))}"
                 self._download_pool.release(sess)
                 if attempt < self.max_retries:
                     time.sleep(self.retry_backoff_s * attempt)
@@ -721,7 +814,7 @@ class SynologyClient:
                 last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
-                if status in (429, 502, 503, 504):
+                if status in _OVERLOAD_STATUS_CODES:
                     self._throttle.on_overload(status)
                 if attempt < self.max_retries:
                     time.sleep(
@@ -745,20 +838,17 @@ class SynologyClient:
                     err = r.json()
                     error_code = (err.get("error") or {}).get("code")
                     last_error = (
-                        f"api_error {(err.get('error') or {}).get('code')} "
-                        f"{body}"
+                        f"api_error {error_code} "
+                        f"{redact_secrets(body)}"
                     )
                 except Exception:  # noqa: BLE001
-                    last_error = f"non-binary {ctype}: {body[:200]}"
+                    last_error = f"non-binary {ctype}: {redact_secrets(body[:200])}"
                 r.close()
                 self._download_pool.release(sess)
+                if error_code in _SESSION_EXPIRED_CODES:
+                    self._try_relogin()
                 if error_code == 117 and not _by_item_id and not explicit_unit:
-                    # Some DSM versions reject valid video unit_ids. Try the
-                    # logical item endpoint once, keeping the response streamed.
                     return self.download(item, folder, _by_item_id=True)
-                # Application-level errors (e.g. 117) used to be returned
-                # as HTTP 200 + JSON and never retried, because _retry()
-                # only catches network exceptions.
                 if attempt < self.max_retries:
                     time.sleep(self.retry_backoff_s * attempt)
                     continue
@@ -768,27 +858,60 @@ class SynologyClient:
                 )
                 return None
 
+            expected_len: Optional[int] = None
+            raw_cl = r.headers.get("Content-Length")
+            if raw_cl:
+                try:
+                    parsed_cl = int(raw_cl)
+                    if parsed_cl > 0:
+                        expected_len = parsed_cl
+                except ValueError:
+                    pass
+
+            stream_err: Optional[str] = None
             try:
                 with open(filepath, "wb") as f:
                     for chunk in r.iter_content(_DOWNLOAD_CHUNK_SIZE):
                         if chunk:
                             f.write(chunk)
+            except (requests.exceptions.RequestException, ConnectionError, OSError) as e:
+                stream_err = f"stream_error: {redact_secrets(str(e))}"
             finally:
                 r.close()
                 self._download_pool.release(sess)
 
-            if filepath.stat().st_size == 0:
+            if stream_err is not None:
                 try:
-                    filepath.unlink()
-                except Exception:
+                    filepath.unlink(missing_ok=True)
+                except OSError:
                     pass
-                last_error = "empty_file"
+                last_error = stream_err
                 if attempt < self.max_retries:
                     time.sleep(self.retry_backoff_s * attempt)
                     continue
                 log.warning(
-                    "Download failed %s (id=%s): empty file",
-                    original_filename, item_id,
+                    "Download failed %s (id=%s unit=%s): %s",
+                    original_filename, item_id, unit_id, last_error,
+                )
+                return None
+
+            actual_size = filepath.stat().st_size if filepath.exists() else 0
+            if actual_size == 0 or (expected_len is not None and actual_size < expected_len):
+                try:
+                    filepath.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                last_error = (
+                    "empty_file"
+                    if actual_size == 0
+                    else f"truncated_file ({actual_size}/{expected_len} bytes)"
+                )
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_s * attempt)
+                    continue
+                log.warning(
+                    "Download failed %s (id=%s): %s",
+                    original_filename, item_id, last_error,
                 )
                 return None
 
@@ -851,8 +974,8 @@ class SynologyClient:
         still_name, still_bytes, motion_name, motion_bytes = extracted
         folder.mkdir(parents=True, exist_ok=True)
         item_id = item["id"]
-        still_path = folder / f"{item_id}_{still_name}"
-        motion_path = folder / f"{item_id}_{motion_name}"
+        still_path = folder / f"{item_id}_{_safe_local_filename(still_name, fallback='still')}"
+        motion_path = folder / f"{item_id}_{_safe_local_filename(motion_name, fallback='motion')}"
         still_path.write_bytes(still_bytes)
         motion_path.write_bytes(motion_bytes)
         return _validate_live_pair(still_path, motion_path)
@@ -865,37 +988,41 @@ class SynologyClient:
             if _is_shared_space(item)
             else "SYNO.Foto.Download"
         )
-        with self._lock:
-            sid = self.sid
-            cookie_dict = {}
-            if self.session is not None:
-                cookie_dict = requests.utils.dict_from_cookiejar(
-                    self.session.cookies
-                )
-        if not sid:
-            return None
-
-        params = {
-            "api": download_api,
-            "method": "download",
-            "version": "1",
-            "item_id": json.dumps([item_id]),
-            "_sid": sid,
-        }
-        if item.get("_synmich_album_id") is not None:
-            params.update(version="2", album_id=item["_synmich_album_id"])
         last_error = None
         for attempt in range(1, self.max_retries + 1):
+            with self._lock:
+                sid = self.sid
+                cookie_dict = (
+                    requests.utils.dict_from_cookiejar(self.session.cookies)
+                    if self.session is not None
+                    else {}
+                )
+                hdr_copy = {
+                    hdr: self.session.headers[hdr]
+                    for hdr in ("Origin", "Referer", "User-Agent")
+                    if self.session is not None and hdr in self.session.headers
+                }
+            if not sid:
+                return None
+
+            params = {
+                "api": download_api,
+                "method": "download",
+                "version": "1",
+                "item_id": json.dumps([item_id]),
+                "_sid": sid,
+            }
+            if item.get("_synmich_album_id") is not None:
+                params.update(version="2", album_id=item["_synmich_album_id"])
+
             if attempt == 1:
                 self._throttle.before_request()
             sess = self._download_pool.acquire()
             sess.cookies.clear()
             if cookie_dict:
                 sess.cookies.update(cookie_dict)
-            if self.session is not None:
-                for hdr in ("Origin", "Referer", "User-Agent"):
-                    if hdr in self.session.headers:
-                        sess.headers[hdr] = self.session.headers[hdr]
+            if hdr_copy:
+                sess.headers.update(hdr_copy)
             try:
                 r = sess.get(
                     f"{self.base_url}/webapi/entry.cgi",
@@ -908,7 +1035,7 @@ class SynologyClient:
                 requests.exceptions.RequestException,
                 ConnectionError,
             ) as e:
-                last_error = f"network: {e}"
+                last_error = f"network: {redact_secrets(str(e))}"
                 self._download_pool.release(sess)
                 if attempt < self.max_retries:
                     time.sleep(self.retry_backoff_s * attempt)
@@ -925,7 +1052,7 @@ class SynologyClient:
                 last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
-                if status in (429, 502, 503, 504):
+                if status in _OVERLOAD_STATUS_CODES:
                     self._throttle.on_overload(status)
                 if attempt < self.max_retries:
                     time.sleep(
@@ -942,15 +1069,34 @@ class SynologyClient:
 
             ctype = r.headers.get("Content-Type", "").lower()
             buf = io.BytesIO()
+            stream_err: Optional[str] = None
             try:
                 for chunk in r.iter_content(_DOWNLOAD_CHUNK_SIZE):
                     if chunk:
                         buf.write(chunk)
+            except (requests.exceptions.RequestException, ConnectionError, OSError) as e:
+                stream_err = f"stream_error: {redact_secrets(str(e))}"
             finally:
                 r.close()
                 self._download_pool.release(sess)
+            if stream_err is not None:
+                last_error = stream_err
+                if attempt < self.max_retries:
+                    time.sleep(self.retry_backoff_s * attempt)
+                    continue
+                log.warning(
+                    "Live zip download failed %s (id=%s): %s",
+                    item.get("filename"), item_id, last_error,
+                )
+                return None
             data = buf.getvalue()
             if "json" in ctype or "html" in ctype or "text" in ctype:
+                try:
+                    err_code = (json.loads(data.decode("utf-8", errors="replace")).get("error") or {}).get("code")
+                except Exception:  # noqa: BLE001
+                    err_code = None
+                if err_code in _SESSION_EXPIRED_CODES:
+                    self._try_relogin()
                 last_error = f"non-binary {ctype}"
                 if attempt < self.max_retries:
                     time.sleep(self.retry_backoff_s * attempt)
@@ -982,24 +1128,24 @@ class SynologyClient:
         List DSM users (requires admin account).
         Returns [{name, uid, ...}].
         """
-        if not self.sid or not self.session:
-            raise SynologyError("Not logged in")
-
         def _do():
-            return self.session.get(
-                f"{self.base_url}/webapi/entry.cgi",
-                params={
-                    "api": "SYNO.Core.User",
-                    "version": "1",
-                    "method": "list",
-                    "type": "local",
-                    "offset": 0,
-                    "limit": 500,
-                    "_sid": self.sid,
-                },
-                verify=self.verify_ssl,
-                timeout=self.timeout,
-            )
+            with self._lock:
+                if not self.sid or not self.session:
+                    raise SynologyError("Not logged in")
+                return self.session.get(
+                    f"{self.base_url}/webapi/entry.cgi",
+                    params={
+                        "api": "SYNO.Core.User",
+                        "version": "1",
+                        "method": "list",
+                        "type": "local",
+                        "offset": 0,
+                        "limit": 500,
+                        "_sid": self.sid,
+                    },
+                    verify=self.verify_ssl,
+                    timeout=self.timeout,
+                )
 
         r = self._retry(_do)
         d = r.json()

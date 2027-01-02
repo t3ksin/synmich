@@ -62,6 +62,16 @@ class OTPBridge:
             ch.event.set()
             return True
 
+    def cancel_all(self) -> int:
+        """Cancel and unblock every pending 2FA OTP wait (on job stop or shutdown)."""
+        with self._lock:
+            challenges = list(self._challenges.values())
+            for ch in challenges:
+                ch.cancelled = True
+                ch.code = ""
+                ch.event.set()
+            return len(challenges)
+
     def pending(self) -> List[Dict[str, object]]:
         with self._lock:
             return [

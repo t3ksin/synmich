@@ -4,12 +4,29 @@ from pathlib import Path
 
 from synmich.core.backup_checkpoint import BackupCheckpoint
 from synmich.core.migrator import album_key, safe_name
+from synmich.core.synology_keepalive import SynologyKeepalive
 
 
 def run_backup(
     sessions, selected, all_mode, owner_only, dest, stats, control, include_timeline=False
 ):
     stats.current_step = "backup"
+    keepalives = []
+    for s in sessions:
+        user = getattr(s.syno, "username", None)
+        pw = getattr(s.syno, "_password", None)
+        if user and pw:
+            try:
+                ka = SynologyKeepalive(
+                    client=s.syno,
+                    username=user,
+                    password=pw,
+                    ping_interval_seconds=1800,
+                )
+                ka.start()
+                keepalives.append(ka)
+            except Exception:  # noqa: BLE001
+                pass
     try:
         with BackupCheckpoint(dest) as checkpoint:
             _run_backup(
@@ -29,6 +46,11 @@ def run_backup(
         stats.log_message(f"Backup failed: {exc}")
         stats.current_step = "error"
     finally:
+        for ka in keepalives:
+            try:
+                ka.stop()
+            except Exception:  # noqa: BLE001
+                pass
         for session in sessions:
             session.syno.close_downloads()
 

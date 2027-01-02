@@ -5,8 +5,9 @@ import re
 import threading
 import time
 from concurrent.futures import (
+    FIRST_COMPLETED,
     ThreadPoolExecutor,
-    as_completed,
+    wait,
 )
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from synmich.core.synology import SynologyClient
 from synmich.core.immich import ImmichClient
 from synmich.core.checkpoint import Checkpoint
+from synmich.logging_setup import redact_secrets
 
 log = logging.getLogger("synmich")
 
@@ -255,10 +257,16 @@ class MigrationStats:
         return self.items_done / elapsed * 60
 
     def log_message(self, msg: str) -> None:
-        self.last_messages.append(msg)
-        self.total_messages_logged += 1
-        if len(self.last_messages) > 100:
-            self.last_messages = self.last_messages[-100:]
+        safe_msg = redact_secrets(msg)
+        with _STATS_LOCK:
+            self.last_messages.append(safe_msg)
+            self.total_messages_logged += 1
+            if len(self.last_messages) > 100:
+                self.last_messages = self.last_messages[-100:]
+
+    def snapshot_logs(self, limit: int = 80) -> List[str]:
+        with _STATS_LOCK:
+            return list(self.last_messages[-limit:])
 
 
 @dataclass
@@ -304,15 +312,48 @@ class UserSession:
     output_dir_name: str = ""
 
 
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
 def safe_name(name: str) -> str:
-    bad = r'\\/:*?"<>|'
-    cleaned = "".join(
-        c
-        for c in name
-        if c not in bad
-        and (c.isprintable() or c.isspace())
-    ).strip()
-    return cleaned[:200] if cleaned else "unnamed"
+    """Sanitize a folder/album component safely across POSIX and Windows."""
+    bad = '\\/:*?"<>|'
+    chars = []
+    for c in str(name or ""):
+        if c in bad:
+            continue
+        if c in "\r\n\t":
+            chars.append(" ")
+        elif c.isprintable():
+            chars.append(c)
+    cleaned = "".join(chars).strip(" .")
+    cleaned = cleaned[:200].strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return "unnamed"
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def safe_filename(name: str, fallback: str = "unnamed") -> str:
+    """Sanitize a filename while preserving its extension and preventing traversal."""
+    raw = str(name or "").replace("\\", "/").split("/")[-1]
+    p = Path(raw)
+    ext = "".join(
+        c for c in p.suffix
+        if c not in '\\/:*?"<>|\r\n\t' and c.isprintable()
+    )[:20]
+    stem = safe_name(p.stem if ext else raw)
+    if stem == "unnamed" and fallback != "unnamed":
+        stem = safe_name(fallback)
+    max_stem = max(1, 200 - len(ext))
+    stem = stem[:max_stem].rstrip(" .") or "unnamed"
+    return f"{stem}{ext}"
 
 
 def album_key(owner_name: str, album: Dict[str, Any]) -> str:
@@ -740,16 +781,16 @@ class Migrator:
                     if all(c[0] != x[0] for x in candidates):
                         candidates.append(c)
                 if len(candidates) > 1:
-                    folder = self._folder_path(
+                    syno_folder = self._folder_path(
                         (source or uploader).syno, item
                     )
-                    if folder:
+                    if syno_folder:
                         existing_id = match_existing_asset(
                             {filename.lower(): candidates},
                             filename,
                             capture,
                             owner_name=uploader.name,
-                            folder_path=folder,
+                            folder_path=syno_folder,
                         )
             if existing_id:
                 self.checkpoint.mark_linked(
@@ -830,10 +871,13 @@ class Migrator:
         if max_mb and filepath.stat().st_size > (
             max_mb * 1024 * 1024
         ):
-            try:
-                filepath.unlink()
-            except Exception:
-                pass
+            for local_path in (filepath, motion_path):
+                if local_path:
+                    try:
+                        local_path.unlink()
+                    except Exception:
+                        pass
+            self.stats.bump("skipped")
             return None, uploader.name
 
         # Upload
@@ -1079,7 +1123,7 @@ class Migrator:
             )
             self.stats.items_total = len(items)
             self.stats.items_done = len(items)
-            self.checkpoint.mark_album_done(passphrase)
+            self.stats.bump("uploaded", len(items))
             self.stats.albums_done += 1
             return
 
@@ -1144,11 +1188,13 @@ class Migrator:
             self.checkpoint.save()
             return
 
-        # Add to album per uploader (with their own API key).
+        # Add to album per uploader (with their own API key), batched in chunks
+        # of 500 to avoid oversized HTTP bodies.
         # v1.0.2: if a user's API key gets `no_permission` on some
         # assets (race condition in parallel attribution), retry the
         # failed adds using the album OWNER's key. The owner has full
         # admin rights on the shared album and can add any visible asset.
+        album_add_failures = 0
         for uploader_name, ids in uploaded_by_uploader.items():
             if not ids:
                 continue
@@ -1157,43 +1203,43 @@ class Migrator:
             )
             if not uploader:
                 continue
-            ok, fail = uploader.immich.add_assets_to_album(
-                immich_album_id, ids
-            )
-            # v1.0.2: retry with the album owner key if some assets
-            # were rejected. This is a workaround for the parallel-
-            # upload race condition where assets occasionally end up
-            # attributed to the "wrong" owner under heavy load.
-            if fail > 0 and uploader.name != owner.name:
-                retry_ok, retry_fail = (
-                    owner.immich.add_assets_to_album(
-                        immich_album_id, ids
-                    )
+            ok_total, fail_total = 0, 0
+            recovered_total = 0
+            for i in range(0, len(ids), 500):
+                batch = ids[i : i + 500]
+                ok, fail = uploader.immich.add_assets_to_album(
+                    immich_album_id, batch
                 )
-                if retry_ok > 0:
-                    self._log(
-                        f"   {uploader_name}: {ok} added, "
-                        f"{retry_ok} recovered via owner retry"
-                        + (
-                            f", {retry_fail} failed"
-                            if retry_fail
-                            else ""
+                if fail > 0 and uploader.name != owner.name:
+                    retry_ok, retry_fail = (
+                        owner.immich.add_assets_to_album(
+                            immich_album_id, batch
                         )
                     )
-                    ok += retry_ok
-                    fail = retry_fail
+                    if retry_ok > 0:
+                        recovered_total += retry_ok
+                        ok_total += ok + retry_ok
+                        fail_total += retry_fail
+                    else:
+                        ok_total += ok
+                        fail_total += fail
                 else:
-                    self._log(
-                        f"   {uploader_name}: {ok} added"
-                        + (f", {fail} failed" if fail else "")
-                    )
+                    ok_total += ok
+                    fail_total += fail
+            album_add_failures += fail_total
+            if recovered_total > 0:
+                self._log(
+                    f"   {uploader_name}: {ok_total - recovered_total} added, "
+                    f"{recovered_total} recovered via owner retry"
+                    + (f", {fail_total} failed" if fail_total else "")
+                )
             else:
                 self._log(
-                    f"   {uploader_name}: {ok} added"
-                    + (f", {fail} failed" if fail else "")
+                    f"   {uploader_name}: {ok_total} added"
+                    + (f", {fail_total} failed" if fail_total else "")
                 )
 
-        if self.stats.failed == failures_before:
+        if self.stats.failed == failures_before and album_add_failures == 0:
             self.checkpoint.mark_album_done(passphrase)
             self.stats.albums_done += 1
         else:
@@ -1224,11 +1270,20 @@ class Migrator:
             if _shared_oid is not None and _shared_oid > 0
             else album.get("owner_user_id")
         )
-        visible_user_ids = {owner_syno_id} if owner_syno_id else set()
+        visible_user_ids = {owner_syno_id} if owner_syno_id is not None else set()
         for p in sharing.get("permission", []) or []:
             uid = p.get("db_id")
-            if uid is not None:
+            if uid is not None and uid in self.syno_id_to_session:
                 visible_user_ids.add(uid)
+            else:
+                syno_name = (p.get("name") or "").lower()
+                if syno_name:
+                    for s in self.sessions:
+                        if s.name.lower() == syno_name:
+                            visible_user_ids.add(s.syno_user_id)
+                            break
+                elif uid is not None:
+                    visible_user_ids.add(uid)
 
         # Choose an owner to list items (any owner that can see)
         list_owner = self.syno_id_to_session.get(owner_syno_id)
@@ -1263,7 +1318,6 @@ class Migrator:
                         f"'{name}' for {user_session.name} "
                         f"with {len(user_items)} items"
                     )
-            self.checkpoint.mark_album_done(passphrase)
             self.stats.albums_done += 1
             return
 
@@ -1278,6 +1332,7 @@ class Migrator:
 
         # For each visible user, create their own album
         # with only their own photos
+        had_album_error = False
         for user_id in visible_user_ids:
             user_session = (
                 self.syno_id_to_session.get(user_id)
@@ -1298,6 +1353,7 @@ class Migrator:
                     user_session.immich.create_album(name)
                 )
             except Exception as e:
+                had_album_error = True
                 self._log(
                     f"✖ Create album '{name}' for "
                     f"{user_session.name}: {e}"
@@ -1343,17 +1399,21 @@ class Migrator:
                 user_session.name, []
             )
             if ids:
-                ok, fail = (
-                    user_session.immich.add_assets_to_album(
-                        user_album_id, ids
+                ok_total, fail_total = 0, 0
+                for i in range(0, len(ids), 500):
+                    ok, fail = user_session.immich.add_assets_to_album(
+                        user_album_id, ids[i : i + 500]
                     )
-                )
+                    ok_total += ok
+                    fail_total += fail
+                if fail_total > 0:
+                    had_album_error = True
                 self._log(
-                    f"     ✓ {ok} added"
-                    + (f", {fail} failed" if fail else "")
+                    f"     ✓ {ok_total} added"
+                    + (f", {fail_total} failed" if fail_total else "")
                 )
 
-        if self.stats.failed == failures_before:
+        if self.stats.failed == failures_before and not had_album_error:
             self.checkpoint.mark_album_done(passphrase)
             self.stats.albums_done += 1
         else:
@@ -1454,49 +1514,66 @@ class Migrator:
         source: Optional[UserSession] = None,
         scope_key: str = "",
     ) -> None:
-        with ThreadPoolExecutor(
-            max_workers=self.workers
-        ) as ex:
-            futures = {}
-            for item in items:
-                if not self.control.check():
-                    break
-                uploader = self._determine_uploader(
-                    item.get("owner_user_id")
-                )
-                if not uploader:
-                    continue
-                fut = ex.submit(
-                    self._process_one_asset,
-                    item,
-                    folder,
-                    uploader,
-                    source=source,
-                    scope_key=scope_key,
-                )
-                futures[fut] = item
-
-            for fut in as_completed(futures):
-                try:
-                    asset_id, name = fut.result()
-                except Exception as e:
-                    # Don't swallow this silently anymore: an exception here
-                    # (e.g. a checkpoint API mismatch) used to surface as
-                    # "0 uploaded, 0 failed" while assets were actually being
-                    # sent to Immich. Log it and mark the failure.
-                    asset_id, name = None, ""
-                    item = futures[fut]
-                    self._log(
-                        f"✖ {item.get('filename')}: {e}"
+        max_in_flight = max(self.workers * 4, 8)
+        ex = ThreadPoolExecutor(max_workers=self.workers)
+        in_flight: Dict[Any, Tuple[Dict[str, Any], UserSession]] = {}
+        idx = 0
+        try:
+            while idx < len(items) or in_flight:
+                while idx < len(items) and len(in_flight) < max_in_flight:
+                    if not self.control.check():
+                        break
+                    item = items[idx]
+                    idx += 1
+                    uploader = self._determine_uploader(item.get("owner_user_id"))
+                    if not uploader:
+                        continue
+                    fut = ex.submit(
+                        self._process_one_asset,
+                        item,
+                        folder,
+                        uploader,
+                        source=source,
+                        scope_key=scope_key,
                     )
-                    self.stats.bump("failed")
-                if asset_id:
-                    uploaded_by_uploader.setdefault(
-                        name, []
-                    ).append(asset_id)
-                self.stats.items_done += 1
-                if self.stats.items_done % 25 == 0:
-                    self.checkpoint.save()
+                    in_flight[fut] = (item, uploader)
+
+                if not in_flight:
+                    break
+
+                done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                for fut in done:
+                    item, uploader = in_flight.pop(fut)
+                    try:
+                        asset_id, name = fut.result()
+                    except Exception as e:
+                        asset_id, name = None, uploader.name
+                        err_text = redact_secrets(str(e))
+                        self._log(f"✖ {item.get('filename')}: {err_text}")
+                        self.checkpoint.mark_failed(
+                            uploader.name,
+                            str(item.get("id", "")),
+                            error=err_text,
+                            filename=item.get("filename", ""),
+                            scope_key=scope_key,
+                        )
+                        self.stats.bump("failed")
+                    if asset_id:
+                        uploaded_by_uploader.setdefault(name, []).append(asset_id)
+                    if not self.control.stop_requested or asset_id is not None:
+                        self.stats.items_done += 1
+                    if self.stats.items_done % 25 == 0:
+                        self.checkpoint.save()
+
+                if self.control.stop_requested:
+                    for pending_fut in list(in_flight.keys()):
+                        pending_fut.cancel()
+                    break
+        except KeyboardInterrupt:
+            self.control.stop()
+            raise
+        finally:
+            ex.shutdown(wait=True, cancel_futures=True)
 
     def run_albums(self) -> None:
         """Migrate all albums."""
@@ -1753,8 +1830,6 @@ class Migrator:
             self.stats.items_total = len(items)
             self.stats.items_done = len(items)
             self.stats.bump("uploaded", len(items))
-            self.checkpoint.mark_shared_space_done()
-            self.checkpoint.save()
             return
 
         folder = (

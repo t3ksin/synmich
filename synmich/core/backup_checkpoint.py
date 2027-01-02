@@ -71,7 +71,11 @@ class BackupCheckpoint:
         """Return (saved path, reused); incomplete Live Photos stay retryable."""
         folder = Path(folder).resolve()
         owner_id = item.get("owner_user_id")
-        if owner_id is not None and owner_id != session.syno_user_id:
+        if (
+            owner_id is not None
+            and session.syno_user_id is not None
+            and owner_id != session.syno_user_id
+        ):
             # Different personal libraries can contain identical IDs/names.
             folder = folder / "_contributors" / str(int(owner_id))
         key = self._key(session, item, folder)

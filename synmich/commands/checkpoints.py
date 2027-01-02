@@ -60,11 +60,17 @@ def cmd_checkpoints_show(args) -> int:
         path = Path(matches[0]["path"])
         cp = Checkpoint(path=path)
     else:
-        # Current checkpoint according to the config
         config = load_config()
+        if not config:
+            error("No configuration found. Run 'synmich init' or specify a checkpoint hash.")
+            return 1
         cp = Checkpoint(config=config)
 
-    summary = cp.get_summary()
+    try:
+        summary = cp.get_summary()
+        unresolved = cp.unresolved_failed_items()
+    finally:
+        cp.close()
 
     console.print()
     section("Checkpoint details")
@@ -89,7 +95,6 @@ def cmd_checkpoints_show(args) -> int:
         for user, n in summary["items_per_user"].items():
             console.print(f"    [bold]{user}:[/] {n:,} items")
 
-    unresolved = cp.unresolved_failed_items()
     if unresolved:
         console.print(f"\n  [bold {COLOR_ERROR}]Unresolved failed items per user:[/]")
         for user, failures in unresolved.items():
@@ -168,7 +173,7 @@ def add_subcommands(subparsers):
         "checkpoints",
         help="Manage migration checkpoints",
     )
-    cp_sub = checkpoints.add_subparsers(dest="cp_action")
+    cp_sub = checkpoints.add_subparsers(dest="cp_action", required=True)
 
     list_p = cp_sub.add_parser("list", help="List all checkpoints")
     list_p.set_defaults(func=cmd_checkpoints_list)

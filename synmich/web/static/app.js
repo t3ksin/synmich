@@ -13,6 +13,7 @@ const state = {
   config: null,
   activeTab: "synology",
   editingUserIndex: null,
+  editingUserOrigName: null,
   synoSelectedAlbums: new Set(),
   synoAlbumsCache: null,
   backupSelectedAlbums: new Set(),
@@ -28,6 +29,7 @@ const state = {
   browseCallback: null,
   browsePath: "",
   sse: null,
+  wasJobActive: false,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -151,15 +153,22 @@ function pullConfigFromUI() {
 
 async function saveConfigToServer(silent = false) {
   pullConfigFromUI();
-  const res = await api("/api/config", {
-    method: "PUT",
-    body: JSON.stringify(state.config),
-  });
-  state.config = res.config;
-  renderUsers();
-  renderTakeoutUsers();
-  if (!silent) {
-    setStatus("#settings-status", "Settings saved.", "ok");
+  try {
+    const res = await api("/api/config", {
+      method: "PUT",
+      body: JSON.stringify(state.config),
+    });
+    state.config = res.config;
+    renderUsers();
+    renderTakeoutUsers();
+    if (!silent) {
+      setStatus("#settings-status", "Settings saved.", "ok");
+    }
+    return true;
+  } catch (e) {
+    setStatus("#settings-status", `Save failed: ${e.message}`, "err");
+    if (!silent) return false;
+    throw e;
   }
 }
 
@@ -187,8 +196,14 @@ function renderUsers() {
         class: "btn btn-red btn-sm",
         text: "Remove",
         onclick: async () => {
-          state.config.users.splice(idx, 1);
-          await saveConfigToServer(true);
+          const removed = state.config.users.splice(idx, 1);
+          try {
+            await saveConfigToServer(true);
+          } catch (e) {
+            state.config.users.splice(idx, 0, ...removed);
+            renderUsers();
+            alert(`Could not remove user: ${e.message}`);
+          }
         },
       }),
     ]);
@@ -278,6 +293,7 @@ function collectSourcePaths(kind) {
 function openUserModal(index = null) {
   state.editingUserIndex = index;
   const u = index !== null ? state.config.users[index] : null;
+  state.editingUserOrigName = u ? (u.name || u.syno_username || "") : null;
   $("#dlg-user-title").textContent = u ? `Edit user: ${u.name}` : "Add user";
   $("#u-name").value = u?.name || "";
   $("#u-syno-user").value = u?.syno_username || "";
@@ -327,13 +343,22 @@ $("#user-form").addEventListener("submit", async (e) => {
     syno_password: $("#u-syno-pass").value,
     immich_api_key: $("#u-immich-key").value.trim(),
   };
+  if (state.editingUserIndex !== null && state.editingUserOrigName) {
+    entry._orig_name = state.editingUserOrigName;
+  }
+  const prevUsers = [...(state.config.users || [])];
   if (state.editingUserIndex !== null) {
     state.config.users[state.editingUserIndex] = entry;
   } else {
     state.config.users.push(entry);
   }
-  await saveConfigToServer(true);
-  $("#dlg-user").close();
+  try {
+    await saveConfigToServer(true);
+    $("#dlg-user").close();
+  } catch (err) {
+    state.config.users = prevUsers;
+    setStatus("#u-test-status", `Save failed: ${err.message}`, "err");
+  }
 });
 
 // ------------------------------------------------------------------ segmented
@@ -415,10 +440,10 @@ function renderSynoAlbums() {
 }
 
 $("#btn-load-syno-albums").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   const box = $("#syno-albums-box");
   box.replaceChildren(el("p", { class: "muted", text: "Loading Synology albums…" }));
   try {
+    await saveConfigToServer(true);
     state.synoAlbumsCache = await api("/api/synology/albums");
     renderSynoAlbums();
   } catch (e) {
@@ -527,10 +552,10 @@ $("#btn-folder-scan").addEventListener("click", async () => {
 
 // ------------------------------------------------------------------ Audit
 $("#btn-run-audit").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   const box = $("#audit-box");
   box.replaceChildren(el("p", { class: "muted", text: "Comparing Synology and Immich albums…" }));
   try {
+    await saveConfigToServer(true);
     const report = await api("/api/audit");
     const t = report.totals || {};
     const sum = $("#audit-summary");
@@ -557,6 +582,9 @@ $("#btn-run-audit").addEventListener("click", async () => {
         class: "album-group-title",
         text: `${u.user} — Syno: ${u.syno_albums} albums · Immich: ${u.immich_albums} albums · Missing: ${u.missing_albums} · Incomplete: ${u.mismatch_albums}`,
       }));
+      if (u.error) {
+        box.appendChild(el("p", { class: "c-red", text: u.error }));
+      }
       for (const a of u.albums || []) {
         const cls = a.status === "ok" ? "c-green" : a.status === "missing" ? "c-red" : "c-amber";
         box.appendChild(el("div", { class: "album-row" }, [
@@ -595,12 +623,16 @@ function renderImmichAlbums() {
           onclick: async () => {
             const next = window.prompt("New album name:", a.name);
             if (!next || next.trim() === a.name) return;
-            await api(`/api/immich/albums/${encodeURIComponent(a.id)}`, {
-              method: "PATCH",
-              body: JSON.stringify({ user_name: uname, new_name: next.trim() }),
-            });
-            a.name = next.trim();
-            renderImmichAlbums();
+            try {
+              await api(`/api/immich/albums/${encodeURIComponent(a.id)}`, {
+                method: "PATCH",
+                body: JSON.stringify({ user_name: uname, new_name: next.trim() }),
+              });
+              a.name = next.trim();
+              renderImmichAlbums();
+            } catch (e) {
+              alert(`Rename failed: ${e.message}`);
+            }
           },
         }),
       ]);
@@ -610,10 +642,10 @@ function renderImmichAlbums() {
 }
 
 $("#btn-load-immich-albums").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   const box = $("#immich-albums-box");
   box.replaceChildren(el("p", { class: "muted", text: "Loading Immich albums…" }));
   try {
+    await saveConfigToServer(true);
     immichAlbumsCache = await api("/api/immich/albums");
     renderImmichAlbums();
   } catch (e) {
@@ -659,7 +691,13 @@ async function refreshReport() {
   $("#btn-export-csv").href = `/api/state/export.csv?kind=${state.reportKind}${source ? `&source=${encodeURIComponent(source)}` : ""}`;
 
   const endpoint = state.reportKind === "failures" ? "/api/state/failures" : "/api/state/duplicates";
-  const data = await api(`${endpoint}?${qs.toString()}`);
+  let data;
+  try {
+    data = await api(`${endpoint}?${qs.toString()}`);
+  } catch (e) {
+    $("#report-footer").textContent = `Could not load report: ${e.message}`;
+    return;
+  }
 
   const breakdownEl = $("#failure-breakdown");
   breakdownEl.replaceChildren();
@@ -716,8 +754,8 @@ $("#report-search").addEventListener("input", refreshReport);
 
 // ------------------------------------------------------------------ Jobs & SSE
 async function startSynologyJob({ retryFailedOnly = false, syncMode = false } = {}) {
-  await saveConfigToServer(true);
   try {
+    await saveConfigToServer(true);
     await api("/api/jobs/synology-migrate", {
       method: "POST",
       body: JSON.stringify({ retry_failed_only: retryFailedOnly, sync_mode: syncMode }),
@@ -732,7 +770,6 @@ $("#btn-sync-syno").addEventListener("click", () => startSynologyJob({ syncMode:
 $("#btn-retry-syno").addEventListener("click", () => startSynologyJob({ retryFailedOnly: true }));
 
 async function startTakeoutJob(retryFailedOnly) {
-  await saveConfigToServer(true);
   const paths = collectSourcePaths("takeout");
   const userName = $("#takeout-user").value;
   if (!paths.length || !userName) {
@@ -740,6 +777,7 @@ async function startTakeoutJob(retryFailedOnly) {
     return;
   }
   try {
+    await saveConfigToServer(true);
     await api("/api/jobs/takeout-migrate", {
       method: "POST",
       body: JSON.stringify({
@@ -761,7 +799,6 @@ $("#btn-start-takeout").addEventListener("click", () => startTakeoutJob(false));
 $("#btn-retry-takeout").addEventListener("click", () => startTakeoutJob(true));
 
 async function startFolderJob(retryFailedOnly) {
-  await saveConfigToServer(true);
   const paths = collectSourcePaths("folder");
   const userName = $("#folder-user").value;
   if (!paths.length || !userName) {
@@ -769,6 +806,7 @@ async function startFolderJob(retryFailedOnly) {
     return;
   }
   try {
+    await saveConfigToServer(true);
     await api("/api/jobs/folder-migrate", {
       method: "POST",
       body: JSON.stringify({
@@ -789,7 +827,6 @@ $("#btn-start-folder").addEventListener("click", () => startFolderJob(false));
 $("#btn-retry-folder").addEventListener("click", () => startFolderJob(true));
 
 $("#btn-start-backup").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   const dest = $("#backup-dest").value.trim();
   if (!dest) {
     alert("Choose a destination folder first.");
@@ -797,6 +834,7 @@ $("#btn-start-backup").addEventListener("click", async () => {
   }
   const allMode = getSegmented("backup-albums-mode") !== "select";
   try {
+    await saveConfigToServer(true);
     await api("/api/jobs/synology-backup", {
       method: "POST",
       body: JSON.stringify({
@@ -843,10 +881,10 @@ function renderBackupAlbums() {
 }
 
 $("#btn-load-backup-albums").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   const box = $("#backup-albums-box");
   box.replaceChildren(el("p", { class: "muted", text: "Loading Synology albums…" }));
   try {
+    await saveConfigToServer(true);
     state.backupAlbumsCache = await api("/api/synology/albums?accounts_key=backup_accounts");
     renderBackupAlbums();
   } catch (e) {
@@ -893,27 +931,35 @@ $("#btn-save-preset").addEventListener("click", async () => {
   const name = window.prompt("Preset name (e.g. Family albums):");
   if (!name || !name.trim()) return;
   const allMode = getSegmented("backup-albums-mode") !== "select";
-  await api("/api/backup/presets", {
-    method: "POST",
-    body: JSON.stringify({
-      name: name.trim(),
-      dest: $("#backup-dest").value.trim(),
-      all_mode: allMode,
-      selected_albums: Array.from(state.backupSelectedAlbums),
-      owner_only: state.backupOwnerOnly,
-      include_timeline: $("#backup-timeline").checked,
-    }),
-  });
-  await loadBackupPresets();
-  $("#backup-preset-select").value = name.trim();
+  try {
+    await api("/api/backup/presets", {
+      method: "POST",
+      body: JSON.stringify({
+        name: name.trim(),
+        dest: $("#backup-dest").value.trim(),
+        all_mode: allMode,
+        selected_albums: Array.from(state.backupSelectedAlbums),
+        owner_only: state.backupOwnerOnly,
+        include_timeline: $("#backup-timeline").checked,
+      }),
+    });
+    await loadBackupPresets();
+    $("#backup-preset-select").value = name.trim();
+  } catch (e) {
+    alert(`Could not save preset: ${e.message}`);
+  }
 });
 
 $("#btn-delete-preset").addEventListener("click", async () => {
   const name = $("#backup-preset-select").value;
   if (!name) return;
   if (!window.confirm(`Delete backup preset "${name}"?`)) return;
-  await api(`/api/backup/presets/${encodeURIComponent(name)}`, { method: "DELETE" });
-  await loadBackupPresets();
+  try {
+    await api(`/api/backup/presets/${encodeURIComponent(name)}`, { method: "DELETE" });
+    await loadBackupPresets();
+  } catch (e) {
+    alert(`Could not delete preset: ${e.message}`);
+  }
 });
 
 // ------------------------------------------------------------------ Schedule
@@ -921,32 +967,64 @@ async function loadSchedule() {
   const s = await api("/api/schedule");
   $("#sched-enabled").checked = Boolean(s.enabled);
   $("#sched-hours").value = String(s.interval_hours || 24);
+  const errNote = s.last_error ? ` · last error: ${s.last_error}` : "";
   $("#schedule-status").textContent = s.enabled && s.next_run_at
-    ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}`
+    ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}${errNote}`
     : "Disabled";
 }
 
 $("#btn-save-schedule").addEventListener("click", async () => {
-  const s = await api("/api/schedule", {
-    method: "PUT",
-    body: JSON.stringify({
-      enabled: $("#sched-enabled").checked,
-      interval_hours: Number($("#sched-hours").value) || 24,
-    }),
-  });
-  $("#schedule-status").textContent = s.enabled && s.next_run_at
-    ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}`
-    : "Disabled";
+  try {
+    const s = await api("/api/schedule", {
+      method: "PUT",
+      body: JSON.stringify({
+        enabled: $("#sched-enabled").checked,
+        interval_hours: Number($("#sched-hours").value) || 24,
+      }),
+    });
+    $("#schedule-status").textContent = s.enabled && s.next_run_at
+      ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}`
+      : "Disabled";
+  } catch (e) {
+    $("#schedule-status").textContent = `Schedule error: ${e.message}`;
+  }
 });
 
 $("#btn-pause").addEventListener("click", async () => {
   const paused = $("#btn-pause").dataset.paused === "1";
-  await api(paused ? "/api/jobs/resume" : "/api/jobs/pause", { method: "POST" });
+  try {
+    await api(paused ? "/api/jobs/resume" : "/api/jobs/pause", { method: "POST" });
+  } catch (e) {
+    alert(e.message);
+  }
 });
 
 $("#btn-stop").addEventListener("click", async () => {
-  await api("/api/jobs/stop", { method: "POST" });
+  try {
+    await api("/api/jobs/stop", { method: "POST" });
+  } catch (e) {
+    alert(e.message);
+  }
 });
+
+const JOB_START_BUTTONS = [
+  "#btn-start-syno",
+  "#btn-sync-syno",
+  "#btn-retry-syno",
+  "#btn-start-takeout",
+  "#btn-retry-takeout",
+  "#btn-start-folder",
+  "#btn-retry-folder",
+  "#btn-start-backup",
+  "#btn-audit-repair",
+];
+
+function setJobButtonsDisabled(disabled) {
+  for (const sel of JOB_START_BUTTONS) {
+    const btn = $(sel);
+    if (btn) btn.disabled = Boolean(disabled);
+  }
+}
 
 function applyJobSnapshot(snap) {
   // Handle incoming 2FA OTP challenges
@@ -962,7 +1040,13 @@ function applyJobSnapshot(snap) {
     $("#dlg-otp").close();
   }
 
-  if (!snap.job_id) return;
+  const active = Boolean(snap.active);
+  setJobButtonsDisabled(active);
+
+  if (!snap.job_id) {
+    state.wasJobActive = false;
+    return;
+  }
   $("#kpi-up").textContent = String(snap.uploaded || 0);
   $("#kpi-linked").textContent = String(snap.linked || 0);
   $("#kpi-dup").textContent = String(snap.duplicate || 0);
@@ -980,7 +1064,6 @@ function applyJobSnapshot(snap) {
     `Elapsed ${fmtDuration(snap.elapsed_seconds)} · ` +
     `ETA ${fmtDuration(snap.eta_seconds)} · ${Math.round(snap.rate_per_minute || 0)}/min`;
 
-  const active = Boolean(snap.active);
   $("#btn-pause").disabled = !active;
   $("#btn-stop").disabled = !active;
   $("#btn-pause").dataset.paused = snap.paused ? "1" : "0";
@@ -990,7 +1073,10 @@ function applyJobSnapshot(snap) {
   logBox.textContent = (snap.logs || []).join("\n");
   logBox.scrollTop = logBox.scrollHeight;
 
-  if (!active) refreshSummaryBadges();
+  if (state.wasJobActive && !active) {
+    refreshSummaryBadges();
+  }
+  state.wasJobActive = active;
 }
 
 function connectSSE() {
@@ -1003,27 +1089,65 @@ function connectSSE() {
       // ignore malformed
     }
   };
+  es.onerror = async () => {
+    try {
+      const st = await api("/api/auth/status");
+      if (st.auth_required && !st.authenticated) {
+        es.close();
+        state.sse = null;
+        $("#auth-gate").classList.remove("hidden");
+        return;
+      }
+    } catch {
+      $("#run-status-line").textContent = "Connection lost — reconnecting to Synmich…";
+    }
+  };
   state.sse = es;
 }
 
+window.addEventListener("pagehide", () => {
+  if (state.sse) {
+    state.sse.close();
+    state.sse = null;
+  }
+});
+
 // ------------------------------------------------------------------ OTP modal
+async function cancelActiveOtp() {
+  const cid = state.activeOtpId;
+  state.activeOtpId = null;
+  if (cid) {
+    try {
+      await api(`/api/auth/otp/${cid}`, { method: "DELETE" });
+    } catch {
+      // ignore if already expired
+    }
+  }
+}
+
 $("#otp-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (!state.activeOtpId) return;
-  await api(`/api/auth/otp/${state.activeOtpId}`, {
-    method: "POST",
-    body: JSON.stringify({ code: $("#otp-code").value.trim() }),
-  });
-  state.activeOtpId = null;
-  $("#dlg-otp").close();
+  const cid = state.activeOtpId;
+  if (!cid) return;
+  try {
+    await api(`/api/auth/otp/${cid}`, {
+      method: "POST",
+      body: JSON.stringify({ code: $("#otp-code").value.trim() }),
+    });
+    state.activeOtpId = null;
+    $("#dlg-otp").close();
+  } catch (err) {
+    alert(`2FA verification error: ${err.message}`);
+  }
 });
 
 $("#btn-otp-cancel").addEventListener("click", async () => {
-  if (state.activeOtpId) {
-    await api(`/api/auth/otp/${state.activeOtpId}`, { method: "DELETE" });
-  }
-  state.activeOtpId = null;
+  await cancelActiveOtp();
   $("#dlg-otp").close();
+});
+
+$("#dlg-otp").addEventListener("cancel", () => {
+  cancelActiveOtp();
 });
 
 // ------------------------------------------------------------------ Folder browser
@@ -1031,7 +1155,15 @@ async function loadBrowse(path, context = "") {
   const qs = new URLSearchParams();
   if (path) qs.set("path", path);
   if (context) qs.set("context", context);
-  const data = await api(`/api/fs/browse?${qs.toString()}`);
+  const list = $("#browse-list");
+  list.replaceChildren(el("div", { class: "hint", text: "Loading directory…" }));
+  let data;
+  try {
+    data = await api(`/api/fs/browse?${qs.toString()}`);
+  } catch (e) {
+    list.replaceChildren(el("div", { class: "c-red", text: e.message }));
+    return;
+  }
   state.browsePath = data.path;
   $("#browse-current-path").textContent = data.path;
   $("#browse-free-space").textContent = data.free_gb != null ? `${data.free_gb} GB free` : "";
@@ -1049,7 +1181,6 @@ async function loadBrowse(path, context = "") {
     }));
   }
 
-  const list = $("#browse-list");
   list.replaceChildren();
   for (const d of data.dirs || []) {
     list.appendChild(el("div", {
@@ -1109,39 +1240,47 @@ function openInfoModal(title, contentNode) {
 }
 
 $("#btn-open-stats").addEventListener("click", async () => {
-  const data = await api("/api/state/summary");
-  const s = data.summary || {};
-  const grid = el("div", { class: "kpi-grid" }, [
-    ["Uploaded", s.uploaded],
-    ["Linked", s.linked],
-    ["Duplicates", s.duplicate],
-    ["Unresolved fails", s.unresolved_failed],
-    ["Albums done", s.albums_done],
-    ["Skipped", s.skipped],
-  ].map(([lbl, val]) => el("div", { class: "kpi-card" }, [
-    el("strong", { text: String(val || 0) }),
-    el("span", { text: lbl }),
-  ])));
-  openInfoModal("Saved Progress (SQLite)", grid);
+  try {
+    const data = await api("/api/state/summary");
+    const s = data.summary || {};
+    const grid = el("div", { class: "kpi-grid" }, [
+      ["Uploaded", s.uploaded],
+      ["Linked", s.linked],
+      ["Duplicates", s.duplicate],
+      ["Unresolved fails", s.unresolved_failed],
+      ["Albums done", s.albums_done],
+      ["Skipped", s.skipped],
+    ].map(([lbl, val]) => el("div", { class: "kpi-card" }, [
+      el("strong", { text: String(val || 0) }),
+      el("span", { text: lbl }),
+    ])));
+    openInfoModal("Saved Progress (SQLite)", grid);
+  } catch (e) {
+    openInfoModal("Saved Progress (SQLite)", el("p", { class: "c-red", text: e.message }));
+  }
 });
 
 $("#btn-open-doctor").addEventListener("click", async () => {
   openInfoModal("Doctor", el("p", { class: "muted", text: "Running diagnostics…" }));
-  const data = await api("/api/doctor");
-  const list = el("div", { class: "stack-sm" });
-  for (const c of data.checks || []) {
-    list.appendChild(el("div", { class: "album-row" }, [
-      el("span", { class: c.ok ? "c-green" : "c-red", text: `${c.ok ? "✓" : "✗"} ${c.name}` }),
-      el("span", { class: "muted", text: c.detail }),
-    ]));
+  try {
+    const data = await api("/api/doctor");
+    const list = el("div", { class: "stack-sm" });
+    for (const c of data.checks || []) {
+      list.appendChild(el("div", { class: "album-row" }, [
+        el("span", { class: c.ok ? "c-green" : "c-red", text: `${c.ok ? "✓" : "✗"} ${c.name}` }),
+        el("span", { class: "muted", text: c.detail }),
+      ]));
+    }
+    $("#dlg-info-content").replaceChildren(list);
+  } catch (e) {
+    $("#dlg-info-content").replaceChildren(el("p", { class: "c-red", text: e.message }));
   }
-  $("#dlg-info-content").replaceChildren(list);
 });
 
 $("#btn-check-nas").addEventListener("click", async () => {
-  await saveConfigToServer(true);
   openInfoModal("Synology NAS Users", el("p", { class: "muted", text: "Querying DSM…" }));
   try {
+    await saveConfigToServer(true);
     const data = await api("/api/nas/users");
     const list = el("div", { class: "stack-sm" });
     if (!data.users?.length) {
@@ -1170,10 +1309,14 @@ $("#btn-open-reset").addEventListener("click", () => {
         text: label,
         onclick: async () => {
           if (!window.confirm(`${label}?`)) return;
-          await api("/api/reset", { method: "POST", body: JSON.stringify({ scope }) });
-          await loadConfig();
-          await refreshSummaryBadges();
-          $("#dlg-info").close();
+          try {
+            await api("/api/reset", { method: "POST", body: JSON.stringify({ scope }) });
+            await loadConfig();
+            await refreshSummaryBadges();
+            $("#dlg-info").close();
+          } catch (e) {
+            alert(`Reset failed: ${e.message}`);
+          }
         },
       })
     ),
@@ -1243,4 +1386,7 @@ async function boot() {
   connectSSE();
 }
 
-boot().catch((e) => console.error(e));
+boot().catch((e) => {
+  console.error(e);
+  $("#run-status-line").textContent = `Could not connect to Synmich backend: ${e.message}`;
+});

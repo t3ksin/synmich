@@ -35,7 +35,7 @@ Instead, synmich migrates **each Synology user into their own Immich account**, 
 | Synology permissions → Immich roles | ❌ | ❌ | ✅ |
 | Synology **Shared Space** | ❌ | ❌ | ✅ |
 | **2FA** with remembered device (enter the code once) | ❌ | ❌ | ✅ |
-| Graphical interface | ❌ | ✅ web | ✅ desktop |
+| Graphical interface | ❌ | ✅ web | ✅ web + standalone app |
 | License | AGPL-3.0 | GPL-3.0 | MIT |
 
 <sub>Based on each project's README at the time of writing — corrections welcome. Both [immich-go](https://github.com/simulot/immich-go) and [PhotoMigrator](https://github.com/jaimetur/PhotoMigrator) are excellent general-purpose photo movers; synmich is the specialist for multi-user Synology Photos with shared albums.</sub>
@@ -44,19 +44,26 @@ Instead, synmich migrates **each Synology user into their own Immich account**, 
 
 ## 🖥️ The app (start here)
 
-The graphical app is the easiest way to use synmich — one window, dark theme, no command line. Install it via the **Quick start** below, then run `synmich gui`.
+The graphical app is the easiest way to use synmich — dark theme, zero command line required. Run `synmich web` (or `synmich gui`, or double-click the standalone executable) on your computer (`http://127.0.0.1:8765`), or deploy it in **Docker** (`http://<nas>:8080`).
 
-**Five operations, as tabs (top bar) — available locally (`synmich web` / standalone binary) or in Docker (`http://<nas>:8080`):**
+**Six operations, as tabs (top bar):**
 
 | Tab | What it does |
 | --- | --- |
-| **Synology to Immich** | Migrate your Synology Photos (albums + Shared Space + timeline) into Immich — each user into their own account, **keeping the original owners, shared albums and permissions** from Synology, with **Retry failed only** |
-| **Google Takeout** | Stream multiple Google Takeout `.zip` archives (or folders) straight into Immich — cross-ZIP JSON sidecars, dates, GPS, descriptions, favorites, Live Photos, albums, and a **Dry-run preview** |
-| **Synology to local** | Download your Synology albums to a folder on this computer with SQLite resume (no Immich needed) |
-| **Immich Albums** | Browse and rename your Immich albums, grouped per user |
+| **Synology to Immich** | Migrate your Synology Photos (albums + Shared Space + timeline) into Immich — each user into their own account, **keeping the original owners, shared albums and permissions**, with **Sync new only**, **Scheduled sync**, and **Retry failed only** |
+| **Google Takeout** | Stream multiple Google Takeout `.zip` archives (or folders) straight into Immich — cross-ZIP JSON sidecars, dates, GPS, descriptions, favorites, archive status, Live Photos, albums, optional sharing, and **Dry-run preview** |
+| **Local Folder / Apple** | Import local directories (Apple Photos exports, external drives, SD cards) with automatic Live Photo pairing, subfolder-to-album creation, and sharing |
+| **Synology to local** | Download your Synology albums and timelines to a local folder with SQLite resume and **saved backup presets** (no Immich needed) |
+| **Immich & Audit** | Run a per-album Synology ↔ Immich audit (matched / incomplete / missing / empty) with 1-click Repair, and browse or rename Immich albums per user |
 | **Failures & Duplicates** | Inspect unresolved errors grouped by error code, browse SHA1 duplicates, export CSV reports, and retry only failed items |
 
-> **No Python?** Download the ready-to-run standalone executable for **macOS**, **Windows**, or **Linux** from [GitHub Releases](https://github.com/t3ksin/synmich/releases), or launch the **Docker Web UI** (`docker compose -f docker/docker-compose.yml up -d`). The legacy Tkinter UI remains available via `synmich gui --legacy-tk`.
+> **No Python?** Download the ready-to-run standalone executable for **macOS**, **Windows**, or **Linux** from [GitHub Releases](https://github.com/t3ksin/synmich/releases), or launch the **Docker Web UI**:
+>
+> ```bash
+> SYNMICH_PASSWORD="choose-a-strong-password" docker compose -f docker/docker-compose.yml up -d
+> ```
+>
+> When listening on a non-localhost address (such as `0.0.0.0` in Docker), authentication is **always enforced** (set `SYNMICH_PASSWORD`, otherwise a random token is printed once in `docker logs synmich`). Optional env vars: `SYNMICH_SYNC_INTERVAL_HOURS` (e.g. `24`) and `SYNMICH_ALLOWED_ROOTS` (Docker default `/data:/takeout:/config`). The legacy Tkinter UI remains available via `pip install -e ".[gui]"` + `synmich gui --legacy-tk`.
 
 **Left panel — Settings (always there):**
 - **Servers.** Your Synology and Immich addresses (an IP with a port is fine, e.g. `192.168.0.2:5000`).
@@ -83,36 +90,24 @@ git clone https://github.com/t3ksin/synmich.git
 cd synmich
 python3 -m venv .venv && source .venv/bin/activate   # Windows: py -m venv .venv && .venv\Scripts\activate
 python -m pip install --upgrade pip
-pip install -e ".[gui]"
-synmich gui                                          # 👉 launch the app
+pip install -e ".[web]"
+synmich web                                          # 👉 launch the Web UI (http://127.0.0.1:8765)
 ```
 
 **Prefer the terminal?** Run `synmich init` instead — an interactive setup wizard that then starts the migration.
 
 > Re-activate the venv (`source .venv/bin/activate`) in each new terminal. If
-> `synmich` isn't found, run **`python -m synmich gui`**.
+> `synmich` isn't found, run **`python -m synmich web`**.
 
 <details>
 <summary><b>Troubleshooting</b> — macOS, Windows & common errors</summary>
 
-- **macOS — grey / blank window:** CustomTkinter needs **Tcl/Tk 8.6**, but
-  Apple's system Python ships 8.5. Check with
-  `python -c "import tkinter; print(tkinter.TkVersion)"`; if it says `8.5`,
-  install Python from [python.org](https://www.python.org/downloads/macos/)
-  (bundles Tk 8.6) and recreate the venv.
-- **`pip` not found / "externally managed" (macOS):** use the python.org
-  Python; inside an activated venv `pip` always works.
-- **"neither 'setup.py' nor 'setup.cfg' found":** your pip is too old for
-  editable installs — `python -m pip install --upgrade pip`, then reinstall.
-- **`synmich: command not found`:** activate the venv, or use
-  `python -m synmich gui` (or `.venv/bin/synmich gui`).
-- **2FA code never requested:** update synmich; older versions rejected
-  standard DSM OTP challenges when optional token/type fields were absent.
-  Use the 6-digit code from your authenticator or Secure SignIn; push-only
-  approval and hardware security-key challenges are not supported. Keep 2FA
-  enabled. Login failures now show the DSM error rather than a generic prompt.
-- **`tkinter` missing (Linux):** `sudo apt install python3-tk` (Debian/Ubuntu)
-  or `sudo dnf install python3-tkinter` (Fedora).
+- **`pip` not found / "externally managed" (macOS):** use a venv (`python3 -m venv .venv`) or Python from [python.org](https://www.python.org/downloads/macos/); inside an activated venv `pip` always works.
+- **"neither 'setup.py' nor 'setup.cfg' found":** your pip is too old for editable installs — `python -m pip install --upgrade pip`, then reinstall.
+- **`synmich: command not found`:** activate the venv, or use `python -m synmich web` (or `.venv/bin/synmich web`).
+- **2FA code never requested:** use the 6-digit code from your authenticator or Secure SignIn; push-only approval and hardware security-key challenges are not supported.
+- **Docker asks for a password:** binding `0.0.0.0` always requires authentication. Set `SYNMICH_PASSWORD` in `docker-compose.yml` (or read the generated token from `docker logs synmich`).
+- **Legacy Tkinter UI (`--legacy-tk`):** install `pip install -e ".[gui]"` (and `python3-tk` on Linux / Tk 8.6 on macOS).
 
 </details>
 
@@ -236,22 +231,28 @@ synmich --help
 
 | Command | What it does |
 | --- | --- |
-| `synmich gui` | Launch the graphical app |
+| `synmich web` / `synmich gui` | Launch the Web UI (default `127.0.0.1:8765`, Docker `0.0.0.0:8080`) |
 | `synmich init` | Setup wizard, then run the first migration |
-| `synmich migrate` | Run the migration (resumable, live dashboard) |
+| `synmich migrate` | Run the Synology → Immich migration (resumable, live dashboard) |
+| `synmich migrate --retry-failed` | Retry only unresolved failed items recorded in SQLite |
 | `synmich migrate --select` | Pick albums in a per-user picker (one tab per user) |
+| `synmich sync` | Incremental Synology → Immich sync (only new photos & albums) |
+| `synmich takeout <paths...>` | Stream Google Takeout `.zip` archives or folders into Immich |
+| `synmich folder <paths...>` | Import local folders / Apple Photos exports into Immich |
+| `synmich verify --audit` | Compare every Synology album against Immich per user |
 | `synmich doctor` | Full diagnostic: servers, accounts, disk, config |
-| `synmich stats` | Checkpoint statistics |
-| `synmich users` | List configured users and their status |
-| `synmich albums` | List the albums detected on Synology |
-| `synmich reset` | Reset the migration checkpoint |
-| `synmich config` | Show config paths and validate |
+| `synmich stats` | Immich + SQLite checkpoint statistics (`--json` supported) |
+| `synmich checkpoints list\|show\|delete\|migrate` | Inspect, delete, or migrate checkpoints |
+| `synmich users` / `synmich albums` | List configured users and detected Synology albums |
+| `synmich logs` / `synmich reset` / `synmich config` | View logs, reset checkpoint, or validate configuration |
 
 ```bash
-synmich migrate                 # migrate everything (albums + timeline)
-synmich migrate --albums-only   # albums only, skip the timeline
-synmich migrate --select        # choose albums, grouped by user
-synmich migrate --dry-run       # simulate: nothing downloaded or uploaded
+synmich migrate                       # migrate everything (albums + timeline)
+synmich migrate --retry-failed        # retry only failed items from SQLite
+synmich sync --no-tui -y              # incremental sync (ideal for cron)
+synmich takeout ./Takeout --dry-run   # preview Google Takeout without uploading
+synmich folder ./AppleExport -u alice # import local folder / Apple Photos export
+synmich verify --audit                # per-album Synology ↔ Immich diff
 ```
 
 > Choosing albums works in both the GUI and the CLI (`--select`). Without it, the CLI migrates everything, optionally filtered by `filters.include_albums_regex` in the config.
@@ -347,13 +348,13 @@ Shipped in 3.0: the **Web UI (Docker & local)**, **Google Takeout**, **Local Fol
 git clone https://github.com/t3ksin/synmich.git
 cd synmich
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[gui,dev]"
+pip install -e ".[web,dev]"
 
 synmich doctor      # sanity-check your setup
-synmich gui         # run the app from source
+synmich web         # run the Web UI from source
 ```
 
-The codebase splits cleanly into `core/` (Synology + Immich clients, the migrator), `ui/` (CLI theming, wizard, album picker), `commands/` (CLI subcommands) and `gui/` (the CustomTkinter app). PRs and issues welcome.
+The codebase splits cleanly into `core/` (Synology + Immich clients, SQLite state, migrator, backup, audit), `sources/` (Google Takeout & local folder importers), `web/` (FastAPI backend + zero-build frontend), `ui/` (CLI theming, wizard, album picker), `commands/` (CLI subcommands) and `gui/` (legacy CustomTkinter app). PRs and issues welcome.
 
 ---
 

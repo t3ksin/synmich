@@ -23,11 +23,16 @@ def cmd_stats(args) -> int:
     except Exception as e:
         error(f"Cannot load config: {e}")
         return 1
+    if not config:
+        error("No config found. Run 'synmich init' first.")
+        return 1
 
     immich_url = (
         config.get("immich", {}).get("url")
         or config.get("immich", {}).get("base_url", "")
-    )
+    ).strip().rstrip("/")
+    if immich_url and "://" not in immich_url:
+        immich_url = "http://" + immich_url
     users = config.get("users", [])
 
     if args.json:
@@ -37,30 +42,31 @@ def cmd_stats(args) -> int:
     section("Immich statistics")
     console.print()
 
-    # Server stats
-    try:
-        first_key = next(
-            u.get("immich_api_key", "") for u in users if u.get("immich_api_key")
-        )
-    except StopIteration:
+    api_keys = [u.get("immich_api_key", "") for u in users if u.get("immich_api_key")]
+    if not api_keys:
         error("No API key available in config")
         return 1
+    first_key = api_keys[0]
 
-    try:
-        r = requests.get(
-            f"{immich_url.rstrip('/')}/api/server/statistics",
-            headers={"x-api-key": first_key},
-            timeout=15,
-        )
-        if r.status_code != 200:
-            warn(f"Cannot get server stats (status {r.status_code})")
-            warn("Note: stats endpoint requires admin permissions")
-            stats_data = None
-        else:
-            stats_data = r.json()
-    except Exception as e:
-        warn(f"Could not fetch server stats: {e}")
-        stats_data = None
+    stats_data = None
+    last_status = None
+    for key in api_keys:
+        try:
+            r = requests.get(
+                f"{immich_url}/api/server/statistics",
+                headers={"x-api-key": key},
+                timeout=15,
+            )
+            if r.status_code == 200:
+                stats_data = r.json()
+                break
+            last_status = r.status_code
+        except Exception as e:
+            warn(f"Could not fetch server stats: {e}")
+            break
+    if stats_data is None and last_status is not None:
+        warn(f"Cannot get server stats (status {last_status})")
+        warn("Note: stats endpoint requires admin permissions")
 
     if stats_data:
         total_photos = 0
@@ -128,7 +134,10 @@ def cmd_stats(args) -> int:
     try:
         from synmich.core.checkpoint import Checkpoint
         cp = Checkpoint(config=config)
-        summary = cp.get_summary()
+        try:
+            summary = cp.get_summary()
+        finally:
+            cp.close()
 
         items = [
             ("Uploaded", f"{summary['uploaded']:,}"),
@@ -198,7 +207,10 @@ def _stats_json(config: Dict[str, Any]) -> int:
     try:
         from synmich.core.checkpoint import Checkpoint
         cp = Checkpoint(config=config)
-        out["checkpoint"] = cp.get_summary()
+        try:
+            out["checkpoint"] = cp.get_summary()
+        finally:
+            cp.close()
     except Exception:
         pass
 

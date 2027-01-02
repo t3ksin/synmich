@@ -18,7 +18,9 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shutil
+import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -108,12 +110,22 @@ def _load_index() -> Dict[str, Any]:
 
 
 def _save_index(index: Dict[str, Any]) -> None:
-    """Save the checkpoint index."""
+    """Save the checkpoint index atomically in UTF-8."""
     p = get_checkpoints_dir() / INDEX_FILE_NAME
-    tmp = p.with_suffix(".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(index, f, indent=2)
-    tmp.replace(p)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(p.parent), prefix=".index-", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(index, f, indent=2, ensure_ascii=False)
+        os.replace(str(tmp), str(p))
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def update_index_for_config(config: Dict[str, Any]) -> None:
@@ -173,7 +185,7 @@ def list_all_checkpoints() -> List[Dict[str, Any]]:
             })
         elif json_path.exists():
             try:
-                with open(json_path) as f:
+                with open(json_path, encoding="utf-8") as f:
                     data = json.load(f)
                 counters = data.get("counters", {})
                 albums_done = len(data.get("albums_done", []))
@@ -220,18 +232,21 @@ def delete_checkpoint(hash_or_prefix: str) -> bool:
 
 
 def migrate_legacy_checkpoint(config: Dict[str, Any]) -> Optional[Path]:
-    """Migrate the old checkpoint.json (v1.0.x) to the new format.
+    """Migrate the old checkpoint.json (v1.0.x) to the v3 SQLite checkpoint.
 
     If ~/.config/synmich/checkpoint.json exists AND already contains
-    data, migrate it to the checkpoint of the current config.
+    data, import it into the SQLite checkpoint for the current config
+    (via the per-config JSON staging path) without corrupting `.sqlite3`.
     """
     from synmich.config import get_checkpoint_file
+    from synmich.core.state import MigrationState
+
     legacy = get_checkpoint_file()
     if not legacy.exists():
         return None
 
     try:
-        with open(legacy) as f:
+        with open(legacy, encoding="utf-8") as f:
             data = json.load(f)
     except Exception:
         return None
@@ -257,23 +272,28 @@ def migrate_legacy_checkpoint(config: Dict[str, Any]) -> Optional[Path]:
         )
         return None
 
-    # Migrate
-    new_path = get_checkpoint_path_for_config(config)
-    if new_path.exists():
+    # Migrate into SQLite (never copy raw JSON onto a .sqlite3 path!)
+    sqlite_path = get_checkpoint_path_for_config(config)
+    if sqlite_path.exists():
         log.info("Checkpoint for current config already exists, skipping migration")
         return None
 
-    # Backup legacy then move
+    legacy_json_target = get_legacy_json_checkpoint_path_for_config(config)
     backup = legacy.with_suffix(".json.legacy-backup")
-    shutil.copy2(legacy, backup)
-    shutil.copy2(legacy, new_path)
+    if not backup.exists():
+        shutil.copy2(legacy, backup)
+    if not legacy_json_target.exists():
+        shutil.copy2(legacy, legacy_json_target)
+
+    st = MigrationState(sqlite_path, legacy_json_path=legacy_json_target)
+    st.close()
     update_index_for_config(config)
 
     log.info(
         "Migrated legacy checkpoint to %s (backup at %s)",
-        new_path.name, backup.name,
+        sqlite_path.name, backup.name,
     )
-    return new_path
+    return sqlite_path
 
 
 class Checkpoint:
@@ -590,7 +610,7 @@ def detect_config_mismatch(
             cp_users = set(st.get_summary().get("users", []))
             st.close()
         else:
-            with open(checkpoint_path) as f:
+            with open(checkpoint_path, encoding="utf-8") as f:
                 cp_data = json.load(f)
             cp_users = set(cp_data.get("syno_to_immich", {}).keys())
     except Exception:

@@ -17,6 +17,9 @@ class ImmichError(Exception):
     pass
 
 
+_RETRYABLE_HTTP_STATUS = {429, 500, 502, 503, 504}
+
+
 def sha1_b64(filepath: Path) -> str:
     """SHA1 du fichier en base64 (pour x-immich-checksum)."""
     h = hashlib.sha1()
@@ -69,7 +72,14 @@ class ImmichClient:
         last = None
         for i in range(1, self.max_retries + 1):
             try:
-                return fn(*args, **kwargs)
+                res = fn(*args, **kwargs)
+            except requests.exceptions.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                if status not in _RETRYABLE_HTTP_STATUS or i >= self.max_retries:
+                    raise
+                last = e
+                time.sleep(self.retry_backoff_s * i)
+                continue
             except (
                 requests.exceptions.RequestException,
                 ConnectionError,
@@ -77,6 +87,19 @@ class ImmichClient:
                 last = e
                 if i < self.max_retries:
                     time.sleep(self.retry_backoff_s * i)
+                    continue
+                raise
+
+            # Also retry transient 429/5xx HTTP responses when fn returns Response.
+            status = getattr(res, "status_code", None)
+            if status in _RETRYABLE_HTTP_STATUS and i < self.max_retries:
+                try:
+                    res.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(self.retry_backoff_s * i)
+                continue
+            return res
         raise last
 
     def _headers(self, extra: Optional[Dict] = None) -> Dict:
@@ -358,20 +381,37 @@ class ImmichClient:
 
         if live_photo_video_id and d.get("status") == "duplicate" and d.get("id"):
             # The upload deduplication response does not apply linkage fields.
-            # Explicitly attach the motion when the still already exists.
-            def _link_motion():
-                response = self._request("put",
-                    f"{self.base_url}/assets/{d['id']}",
-                    headers=self._headers({"Content-Type": "application/json"}),
-                    json={"livePhotoVideoId": live_photo_video_id},
-                    timeout=self.timeout,
-                )
-                response.raise_for_status()
-
-            try:
-                self._retry(_link_motion)
-            except Exception as e:
-                return None, False, f"live_photo_link_failed: {e}"
+            # Explicitly attach the motion when the still already exists (PUT v1 -> PATCH v2+).
+            url = f"{self.base_url}/assets/{d['id']}"
+            headers = self._headers({"Content-Type": "application/json"})
+            payload = {"livePhotoVideoId": live_photo_video_id}
+            linked_ok = False
+            last_link_err: Optional[str] = None
+            for method in ("put", "patch"):
+                try:
+                    resp = self._retry(
+                        lambda m=method: self._request(
+                            m, url, headers=headers, json=payload, timeout=self.timeout
+                        )
+                    )
+                except Exception as e:  # noqa: BLE001
+                    last_link_err = str(e)
+                    break
+                if resp.status_code in (404, 405):
+                    last_link_err = f"http_{resp.status_code}"
+                    continue
+                if resp.status_code in (200, 201, 204):
+                    try:
+                        resp.raise_for_status()
+                    except Exception as e:  # noqa: BLE001
+                        last_link_err = str(e)
+                        break
+                    linked_ok = True
+                    break
+                last_link_err = f"http_{resp.status_code}: {resp.text[:200]}"
+                break
+            if not linked_ok:
+                return None, False, f"live_photo_link_failed: {last_link_err or 'unknown'}"
 
         if expected_type and d.get("status") == "duplicate" and d.get("id"):
             # A previous broken migration may have uploaded MOV bytes under a
@@ -488,16 +528,38 @@ class ImmichClient:
 
         ok, fail = 0, 0
         try:
-            for entry in r.json():
-                if entry.get("success") or entry.get(
-                    "error"
-                ) == "duplicate":
+            body = r.json()
+            if not isinstance(body, list):
+                return 0, len(asset_ids)
+            for entry in body:
+                if isinstance(entry, dict) and (
+                    entry.get("success") or entry.get("error") == "duplicate"
+                ):
                     ok += 1
                 else:
                     fail += 1
         except Exception:
-            ok = len(asset_ids)
+            return 0, len(asset_ids)
         return ok, fail
+
+    def asset_statistics(self) -> Optional[Dict[str, Any]]:
+        """Return Immich asset counts via GET /api/assets/statistics."""
+        try:
+            r = self._retry(
+                lambda: self._request(
+                    "get",
+                    f"{self.base_url}/assets/statistics",
+                    headers=self._headers(),
+                    timeout=self.timeout,
+                )
+            )
+            if r.status_code == 200:
+                data = r.json()
+                if isinstance(data, dict):
+                    return data
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
     def search_assets(
         self, size: int = 1000

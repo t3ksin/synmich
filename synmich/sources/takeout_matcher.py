@@ -3,12 +3,13 @@
 Handles real-world Google Takeout exports:
 - Multiple split .zip archives (e.g. takeout-001.zip .. takeout-050.zip) or
   already-extracted folders, without decompressing everything upfront.
+- Cached ZipFile handles during scan/extraction (O(N) instead of O(N^2)).
 - Cross-ZIP sidecar matching (a media file in zip #2 matched to its JSON in zip #7).
 - Both legacy `.json` and newer `.supplemental-metadata.json` sidecars.
 - Google's 46-character filename truncation on sidecars.
 - Numbered duplicate patterns: `IMG_001(1).jpg` <-> `IMG_001.jpg(1).json`.
 - Multilingual edited suffixes (`-edited`, `-modifié`, `-bearbeitet`, ...).
-- Multilingual year folders (`Photos from 2023`, `Photos de 2023`, ...) vs real albums.
+- Multilingual year folders (`Photos from 2023`, `Photos de 2023`, `Fotos aus 2023`, ...) vs real albums.
 - Trash filtering, Archive status, Favorites, GPS, descriptions, and Live Photo pairing.
 """
 
@@ -17,9 +18,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import unicodedata
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -37,38 +40,69 @@ MEDIA_EXTS = IMAGE_EXTS | VIDEO_EXTS
 LIVE_STILL_EXTS = {".heic", ".heif", ".jpg", ".jpeg"}
 LIVE_VIDEO_EXTS = {".mp4", ".mov"}
 MAX_LIVE_MOTION_BYTES = 25 * 1024 * 1024  # 25 MiB cap to avoid pairing real movies
+MAX_SIDECAR_JSON_BYTES = 5 * 1024 * 1024  # 5 MiB cap against malformed/corrupt JSON entries
 
 # Multilingual chronological folder patterns (NOT user albums).
 _YEAR_FOLDER_RE = re.compile(
     r"^(?:"
     r"photos?\s+(?:from|de|du|del|da|van|aus)\s+\d{4}"
-    r"|fotos?\s+(?:von|de|del|da|uit)\s+\d{4}"
+    r"|fotos?\s+(?:von|aus|de|del|da|uit)\s+\d{4}"
     r"|foto(?:'s)?\s+(?:uit|del|di)\s+\d{4}"
     r"|zdj[eę]cia\s+z\s+roku\s+\d{4}"
     r"|bilder\s+aus\s+\d{4}"
+    r"|foton\s+fr[åa]n\s+\d{4}"
+    r"|fotky\s+z\s+roku\s+\d{4}"
+    r"|фото\s+за\s+\d{4}(?:\s+год)?"
+    r"|\d{4}\s*年の写真"
+    r"|\d{4}年的照片"
+    r"|\d{4}년\s*사진"
+    r"|\d{4}\s+yılına\s+ait\s+fotoğraflar"
     r"|\d{4}"
     r")$",
     re.IGNORECASE,
 )
 
 _TRASH_FOLDERS = {
-    "trash", "bin", "corbeille", "papierkorb", "cestino", "papelera", "lixeira", "prullenbak",
+    "trash", "bin", "corbeille", "papierkorb", "cestino", "papelera",
+    "lixeira", "prullenbak", "kosz", "корзина", "ゴミ箱", "回收站", "垃圾桶",
+    "çöp kutusu", "papperskorg", "koš",
 }
 _ARCHIVE_FOLDERS = {
     "archive", "archives", "archiv", "archivio", "archivo", "archief",
+    "arquivo", "archiwum", "архив", "アーカイブ", "归档", "보관함",
 }
 _SYSTEM_FOLDERS = _TRASH_FOLDERS | _ARCHIVE_FOLDERS | {
-    "google photos", "photos", "takeout", "print subscriptions", "failed videos",
+    "google photos", "google fotos", "google photo", "zdjęcia google",
+    "google фото", "google フォト", "google 相册", "google 포토",
+    "photos", "takeout", "print subscriptions", "failed videos",
 }
 
-# Multilingual edited suffixes appended by Google Photos before the extension.
+# Multilingual edited suffixes appended by Google Photos before extension (optionally before (1)).
 _EDITED_RE = re.compile(
-    r"^(?P<stem>.+?)(?:-edited|-modifi[eé]|-bearbeitet|-modificato|-editado|-bewerkt|-edytowane|-измененный)$",
+    r"^(?P<stem>.+?)"
+    r"(?:-edited|-modifi[eé]|-bearbeitet|-modificato|-editado|-bewerkt|"
+    r"-edytowane|-измен[её]нный|-編集済み|-已编辑|-수정됨|-düzenlendi|"
+    r"-redigerad|-upraveno)"
+    r"(?P<num>\(\d+\))?$",
     re.IGNORECASE,
 )
 
 # Numbered duplicate pattern: IMG_001(1).jpg -> base=IMG_001, num=(1), ext=.jpg
 _NUMBERED_MEDIA_RE = re.compile(r"^(?P<stem>.+?)(?P<num>\(\d+\))(?P<ext>\.[^.]+)$")
+_NUMBERED_JSON_END_RE = re.compile(r"\(\d+\)\.json$", re.IGNORECASE)
+
+
+def _get_cached_zip(
+    container: Path, zf_cache: Optional[Dict[Path, zipfile.ZipFile]]
+) -> Tuple[zipfile.ZipFile, bool]:
+    """Return (ZipFile, should_close). Reuses handle from zf_cache when provided."""
+    if zf_cache is not None:
+        zf = zf_cache.get(container)
+        if zf is None:
+            zf = zipfile.ZipFile(container, "r")
+            zf_cache[container] = zf
+        return zf, False
+    return zipfile.ZipFile(container, "r"), True
 
 
 @dataclass(frozen=True)
@@ -81,22 +115,55 @@ class ArchiveEntry:
     is_zip: bool
     crc32: Optional[int] = None
 
-    def read_bytes(self) -> bytes:
+    def read_bytes(
+        self,
+        *,
+        zf_cache: Optional[Dict[Path, zipfile.ZipFile]] = None,
+        max_bytes: Optional[int] = None,
+    ) -> bytes:
+        if max_bytes is not None and self.size > max_bytes:
+            raise ValueError(f"Entry exceeds max_bytes ({self.size} > {max_bytes})")
         if self.is_zip:
-            with zipfile.ZipFile(self.container, "r") as zf:
-                return zf.read(self.member)
-        return (self.container / self.member).read_bytes()
+            zf, should_close = _get_cached_zip(self.container, zf_cache)
+            try:
+                with zf.open(self.member, "r") as src:
+                    if max_bytes is not None:
+                        data = src.read(max_bytes + 1)
+                        if len(data) > max_bytes:
+                            raise ValueError(f"Entry exceeds max_bytes ({max_bytes})")
+                        return data
+                    return src.read()
+            finally:
+                if should_close:
+                    zf.close()
+        p = self.container / self.member
+        if max_bytes is not None:
+            with open(p, "rb") as src:
+                data = src.read(max_bytes + 1)
+                if len(data) > max_bytes:
+                    raise ValueError(f"File exceeds max_bytes ({max_bytes})")
+                return data
+        return p.read_bytes()
 
-    def extract_to(self, target: Path) -> Path:
+    def extract_to(
+        self,
+        target: Path,
+        *,
+        zf_cache: Optional[Dict[Path, zipfile.ZipFile]] = None,
+    ) -> Path:
         target.parent.mkdir(parents=True, exist_ok=True)
         if self.is_zip:
-            with zipfile.ZipFile(self.container, "r") as zf, zf.open(self.member, "r") as src:
-                with open(target, "wb") as dst:
+            zf, should_close = _get_cached_zip(self.container, zf_cache)
+            try:
+                with zf.open(self.member, "r") as src, open(target, "wb") as dst:
                     while True:
                         chunk = src.read(1024 * 1024)
                         if not chunk:
                             break
                         dst.write(chunk)
+            finally:
+                if should_close:
+                    zf.close()
         else:
             src_path = self.container / self.member
             with open(src_path, "rb") as src, open(target, "wb") as dst:
@@ -173,7 +240,13 @@ class TakeoutScanSummary:
         }
 
 
-_TAKEOUT_ROOT_RE = re.compile(r"^takeout(?:[-_\s]\d+)?$", re.IGNORECASE)
+# Matches `Takeout`, `Takeout-2`, `Takeout 3`, and standard Google archive roots
+# like `takeout-20240101T120000Z-001`.
+_TAKEOUT_ROOT_RE = re.compile(r"^takeout(?:[-_\s][0-9A-Za-z]+)*$", re.IGNORECASE)
+_GOOGLE_PHOTOS_ROOTS = {
+    "google photos", "google fotos", "google photo", "zdjęcia google",
+    "google фото", "google フォト", "google 相册", "google 포토",
+}
 _ALBUM_METADATA_FILES = {
     "metadata.json",
     "métadonnées.json",
@@ -181,6 +254,13 @@ _ALBUM_METADATA_FILES = {
     "metadati.json",
     "metadatos.json",
     "metadados.json",
+    "metadane.json",
+    "метаданные.json",
+    "メタデータ.json",
+    "元数据.json",
+    "中繼資料.json",
+    "메타데이터.json",
+    "meta veriler.json",
 }
 
 
@@ -194,12 +274,15 @@ def _clean_space(text: str) -> str:
 
 def _normalize_member_path(raw: str) -> str:
     p = _nfc(raw).replace("\\", "/").lstrip("/")
-    # Strip leading "Takeout[-N]/Google Photos/" (including French non-breaking
-    # space `Google\xa0Photos` and macOS Safari auto-extracted `Takeout-2`, `Takeout-3`).
+    # Strip up to two leading Takeout roots (e.g. `takeout-20240101T120000Z-001/Takeout/`
+    # or Safari auto-extracted `Takeout-2/`) and localized `Google Photos/`.
     parts = [seg for seg in p.split("/") if seg and seg != "."]
-    if parts and _TAKEOUT_ROOT_RE.match(_clean_space(parts[0])):
-        parts = parts[1:]
-    if parts and _clean_space(parts[0]).lower() in ("google photos", "google fotos", "google photo"):
+    for _ in range(2):
+        if parts and _TAKEOUT_ROOT_RE.match(_clean_space(parts[0])):
+            parts = parts[1:]
+        else:
+            break
+    if parts and _clean_space(parts[0]).lower() in _GOOGLE_PHOTOS_ROOTS:
         parts = parts[1:]
     return "/".join(parts)
 
@@ -263,7 +346,10 @@ def _parse_sidecar_json(raw_bytes: bytes) -> TakeoutMetadata:
     return meta
 
 
-def _collect_entries(paths: Sequence[Path]) -> Tuple[List[Tuple[str, ArchiveEntry]], int]:
+def _collect_entries(
+    paths: Sequence[Path],
+    zf_cache: Optional[Dict[Path, zipfile.ZipFile]] = None,
+) -> Tuple[List[Tuple[str, ArchiveEntry]], int]:
     """Walk all ZIP files and/or directories and return (normalized_path, ArchiveEntry) list."""
     entries: List[Tuple[str, ArchiveEntry]] = []
     archives_count = 0
@@ -273,24 +359,45 @@ def _collect_entries(paths: Sequence[Path]) -> Tuple[List[Tuple[str, ArchiveEntr
 
     for p in paths:
         p = Path(p)
-        if not p.exists():
+        try:
+            if not p.exists():
+                continue
+            is_file = p.is_file()
+            is_dir = p.is_dir()
+        except OSError:
             continue
-        if p.is_file() and p.suffix.lower() == ".zip":
-            zip_files.append(p)
-        elif p.is_dir():
-            zips_inside = sorted(
-                child for child in p.iterdir()
-                if child.is_file() and child.suffix.lower() == ".zip"
-            )
+        if is_file and p.suffix.lower() == ".zip":
+            zip_files.append(p.resolve())
+        elif is_dir:
+            zips_inside: List[Path] = []
+            subdirs_inside: List[Path] = []
+            try:
+                for child in sorted(p.iterdir()):
+                    if child.name.startswith(".") or child.name == "__MACOSX":
+                        continue
+                    try:
+                        if child.is_file() and child.suffix.lower() == ".zip":
+                            zips_inside.append(child.resolve())
+                        elif child.is_dir():
+                            subdirs_inside.append(child.resolve())
+                    except OSError:
+                        continue
+            except OSError:
+                continue
             if zips_inside:
                 zip_files.extend(zips_inside)
+                # Also scan extracted Takeout subdirectories sitting alongside ZIPs.
+                for sd in subdirs_inside:
+                    if _TAKEOUT_ROOT_RE.match(_clean_space(sd.name)) or _clean_space(sd.name).lower() in _GOOGLE_PHOTOS_ROOTS:
+                        plain_dirs.append(sd)
             else:
-                plain_dirs.append(p)
+                plain_dirs.append(p.resolve())
 
     for zp in sorted(set(zip_files)):
         archives_count += 1
         try:
-            with zipfile.ZipFile(zp, "r") as zf:
+            zf, should_close = _get_cached_zip(zp, zf_cache)
+            try:
                 for info in zf.infolist():
                     if info.is_dir():
                         continue
@@ -308,26 +415,40 @@ def _collect_entries(paths: Sequence[Path]) -> Tuple[List[Tuple[str, ArchiveEntr
                             crc32=info.CRC,
                         ),
                     ))
-        except zipfile.BadZipFile as e:
-            log.warning("Skipping corrupt zip %s: %s", zp, e)
+            finally:
+                if should_close:
+                    zf.close()
+        except (zipfile.BadZipFile, OSError) as e:
+            log.warning("Skipping corrupt/unreadable zip %s: %s", zp, e)
 
-    for root in plain_dirs:
+    seen_files: Set[Path] = set()
+    for root in sorted(set(plain_dirs)):
         archives_count += 1
-        for fp in root.rglob("*"):
-            if not fp.is_file():
-                continue
-            if fp.name.startswith(".") or "__MACOSX" in fp.parts:
-                continue
-            rel = fp.relative_to(root).as_posix()
-            norm = _normalize_member_path(rel)
-            try:
-                size = fp.stat().st_size
-            except OSError:
-                continue
-            entries.append((
-                norm,
-                ArchiveEntry(container=root, member=rel, size=size, is_zip=False),
-            ))
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != "__MACOSX"
+            )
+            base = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fp = base / fname
+                try:
+                    if not fp.is_file():
+                        continue
+                    resolved_fp = fp.resolve()
+                    if resolved_fp in seen_files:
+                        continue
+                    seen_files.add(resolved_fp)
+                    size = fp.stat().st_size
+                except OSError:
+                    continue
+                rel = fp.relative_to(root).as_posix()
+                norm = _normalize_member_path(rel)
+                entries.append((
+                    norm,
+                    ArchiveEntry(container=root, member=rel, size=size, is_zip=False),
+                ))
 
     return entries, archives_count
 
@@ -385,9 +506,14 @@ def _find_sidecar(
                 return folder_jsons[trunc]
 
     # Prefix match for partial supplemental suffixes (.suppl.json, .s.json, etc.)
+    # Guard against stealing a numbered duplicate's sidecar (e.g. img.jpg.suppl(1).json).
     prefix_suppl = f"{low}.s"
     for jname, jentry in folder_jsons.items():
-        if jname.startswith(prefix_suppl) and jname.endswith(".json"):
+        if (
+            jname.startswith(prefix_suppl)
+            and jname.endswith(".json")
+            and not _NUMBERED_JSON_END_RE.search(jname)
+        ):
             return jentry
 
     # 4) Edited variant: inherit original's JSON if present.
@@ -395,7 +521,8 @@ def _find_sidecar(
     ext = Path(low).suffix
     m_ed = _EDITED_RE.match(stem)
     if m_ed:
-        orig_name = f"{m_ed.group('stem')}{ext}"
+        num = m_ed.group("num") or ""
+        orig_name = f"{m_ed.group('stem')}{num}{ext}"
         found = _find_sidecar(orig_name, folder_jsons)
         if found is not None:
             return found
@@ -404,7 +531,11 @@ def _find_sidecar(
     #    or IMG_1234.PNG paired with IMG_1234.JPG.supplemental-metadata.json).
     stem_dot = f"{stem}."
     for jname, jentry in folder_jsons.items():
-        if not jname.startswith(stem_dot) or not jname.endswith(".json"):
+        if (
+            not jname.startswith(stem_dot)
+            or not jname.endswith(".json")
+            or _NUMBERED_JSON_END_RE.search(jname)
+        ):
             continue
         rest = jname[len(stem_dot):]
         alt_ext = "." + rest.split(".", 1)[0]
@@ -420,7 +551,20 @@ def _is_edited_filename(filename: str) -> Tuple[bool, str]:
     m = _EDITED_RE.match(p.stem)
     if not m:
         return False, _nfc(filename).lower()
-    return True, f"{m.group('stem')}{p.suffix}".lower()
+    num = m.group("num") or ""
+    return True, f"{m.group('stem')}{num}{p.suffix}".lower()
+
+
+def _safe_read_sidecar(
+    sidecar: ArchiveEntry,
+    zf_cache: Dict[Path, zipfile.ZipFile],
+) -> TakeoutMetadata:
+    try:
+        raw = sidecar.read_bytes(zf_cache=zf_cache, max_bytes=MAX_SIDECAR_JSON_BYTES)
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError, ValueError) as e:
+        log.warning("Skipping unreadable Takeout JSON sidecar %s: %s", sidecar.member, e)
+        return TakeoutMetadata(has_json=False)
+    return _parse_sidecar_json(raw)
 
 
 def scan_takeout(
@@ -430,7 +574,30 @@ def scan_takeout(
     include_trash: bool = False,
 ) -> TakeoutScanSummary:
     """Index Google Takeout archives/folders and return a complete scan summary."""
-    raw_entries, archives_scanned = _collect_entries(paths)
+    zf_cache: Dict[Path, zipfile.ZipFile] = {}
+    try:
+        return _scan_takeout_with_cache(
+            paths,
+            zf_cache=zf_cache,
+            edited_mode=edited_mode,
+            include_trash=include_trash,
+        )
+    finally:
+        for zf in zf_cache.values():
+            try:
+                zf.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def _scan_takeout_with_cache(
+    paths: Sequence[Path],
+    *,
+    zf_cache: Dict[Path, zipfile.ZipFile],
+    edited_mode: str,
+    include_trash: bool,
+) -> TakeoutScanSummary:
+    raw_entries, archives_scanned = _collect_entries(paths, zf_cache=zf_cache)
 
     # Group JSON sidecars and media by logical parent folder.
     jsons_by_folder: Dict[str, Dict[str, ArchiveEntry]] = {}
@@ -447,8 +614,9 @@ def scan_takeout(
             low_name = _nfc(fname).lower()
             if low_name in _ALBUM_METADATA_FILES and folder:
                 try:
-                    adata = json.loads(entry.read_bytes().decode("utf-8", errors="replace"))
-                    title = (adata.get("title") or "").strip()
+                    raw = entry.read_bytes(zf_cache=zf_cache, max_bytes=MAX_SIDECAR_JSON_BYTES)
+                    adata = json.loads(raw.decode("utf-8", errors="replace"))
+                    title = (adata.get("title") or "").strip() if isinstance(adata, dict) else ""
                     if title:
                         album_titles_by_folder[folder] = title
                 except Exception:  # noqa: BLE001
@@ -460,12 +628,7 @@ def scan_takeout(
 
     trashed_skipped = 0
     edited_skipped = 0
-    live_photos_paired = 0
 
-    # Group candidates by (filename_lower, size) so copies across year folders
-    # and album folders merge even when only one copy has a JSON sidecar.
-    # Two files with the same name and exact size are kept separate only when
-    # both have JSON timestamps that disagree by > 2 seconds.
     buckets: Dict[Tuple[str, int], List[TakeoutMediaItem]] = {}
 
     for folder, media_list in sorted(media_by_folder.items()):
@@ -480,39 +643,19 @@ def scan_takeout(
 
         folder_jsons = jsons_by_folder.get(folder, {})
 
-        # Pre-index stems in this folder for Live Photo pairing & edited-mode filtering.
-        stills_by_stem: Dict[str, List[Tuple[str, ArchiveEntry]]] = {}
-        videos_by_stem: Dict[str, List[Tuple[str, ArchiveEntry]]] = {}
+        # Pre-filter by edited_mode and trash metadata before Live Photo pairing so
+        # edited-only still keeps its motion companion and trashed stills don't swallow videos.
         edited_originals: Set[str] = set()
-
-        for fname, entry in media_list:
+        for fname, _ in media_list:
             is_ed, orig_low = _is_edited_filename(fname)
             if is_ed:
                 edited_originals.add(orig_low)
-            ext = Path(fname).suffix.lower()
-            stem_low = Path(fname).stem.lower()
-            if ext in LIVE_STILL_EXTS:
-                stills_by_stem.setdefault(stem_low, []).append((fname, entry))
-            elif ext in LIVE_VIDEO_EXTS:
-                videos_by_stem.setdefault(stem_low, []).append((fname, entry))
 
-        # Identify motion video companions paired with a still in the same folder.
-        paired_video_names: Set[str] = set()
-        motion_for_still: Dict[str, ArchiveEntry] = {}
-        for stem_low, stills in stills_by_stem.items():
-            vids = videos_by_stem.get(stem_low)
-            if not vids:
-                continue
-            small_vids = [(vn, ve) for vn, ve in vids if 0 < ve.size <= MAX_LIVE_MOTION_BYTES]
-            if small_vids:
-                motion_name, motion_entry = small_vids[0]
-                paired_video_names.add(motion_name.lower())
-                motion_for_still[stills[0][0].lower()] = motion_entry
+        kept_entries: List[Tuple[str, ArchiveEntry, bool, TakeoutMetadata]] = []
+        stills_by_stem: Dict[str, List[str]] = {}
+        videos_by_stem: Dict[str, List[Tuple[str, ArchiveEntry]]] = {}
 
         for fname, entry in media_list:
-            if fname.lower() in paired_video_names:
-                continue
-
             is_ed, orig_low = _is_edited_filename(fname)
             if edited_mode == "original-only" and is_ed:
                 edited_skipped += 1
@@ -522,23 +665,49 @@ def scan_takeout(
                 continue
 
             sidecar = _find_sidecar(fname, folder_jsons)
-            meta = _parse_sidecar_json(sidecar.read_bytes()) if sidecar else TakeoutMetadata()
+            meta = _safe_read_sidecar(sidecar, zf_cache) if sidecar else TakeoutMetadata()
             if kind == "archive":
                 meta.is_archived = True
             if meta.is_trashed and not include_trash:
                 trashed_skipped += 1
                 continue
 
-            motion_entry = motion_for_still.get(fname.lower())
-            if motion_entry is not None:
-                live_photos_paired += 1
+            kept_entries.append((fname, entry, is_ed, meta))
+            ext = Path(fname).suffix.lower()
+            stem_low = Path(_nfc(fname)).stem.lower()
+            orig_stem_low = Path(orig_low).stem.lower()
+            if ext in LIVE_STILL_EXTS:
+                stills_by_stem.setdefault(stem_low, []).append(fname.lower())
+                if is_ed and orig_stem_low != stem_low:
+                    stills_by_stem.setdefault(orig_stem_low, []).append(fname.lower())
+            elif ext in LIVE_VIDEO_EXTS:
+                videos_by_stem.setdefault(stem_low, []).append((fname, entry))
 
+        # Pair motion videos only with kept stills.
+        paired_video_names: Set[str] = set()
+        motion_for_still: Dict[str, ArchiveEntry] = {}
+        for stem_low, still_names in stills_by_stem.items():
+            vids = videos_by_stem.get(stem_low)
+            if not vids:
+                continue
+            small_vids = [(vn, ve) for vn, ve in vids if 0 < ve.size <= MAX_LIVE_MOTION_BYTES]
+            if not small_vids:
+                continue
+            motion_name, motion_entry = small_vids[0]
+            target_still = next((sn for sn in still_names if sn not in motion_for_still), None)
+            if target_still is not None:
+                paired_video_names.add(motion_name.lower())
+                motion_for_still[target_still] = motion_entry
+
+        for fname, entry, is_ed, meta in kept_entries:
+            if fname.lower() in paired_video_names:
+                continue
+
+            motion_entry = motion_for_still.get(fname.lower())
             bkey = (fname.lower(), entry.size)
             bucket = buckets.setdefault(bkey, [])
             matched_existing: Optional[TakeoutMediaItem] = None
             for cand in bucket:
-                # If both entries come from ZIPs and have differing CRC32s,
-                # they are definitively different files despite equal name+size.
                 if (
                     cand.entry.crc32 is not None
                     and entry.crc32 is not None
@@ -554,8 +723,12 @@ def scan_takeout(
             if matched_existing is not None:
                 if album_name:
                     matched_existing.albums.add(album_name)
+                was_archived = matched_existing.metadata.is_archived or meta.is_archived
+                was_fav = matched_existing.metadata.is_favorite or meta.is_favorite
                 if not matched_existing.metadata.has_json and meta.has_json:
                     matched_existing.metadata = meta
+                matched_existing.metadata.is_archived = was_archived
+                matched_existing.metadata.is_favorite = was_fav
                 if matched_existing.motion_entry is None and motion_entry is not None:
                     matched_existing.motion_entry = motion_entry
                 continue
@@ -563,7 +736,9 @@ def scan_takeout(
             ts_bucket = int(meta.taken_timestamp) if meta.taken_timestamp else 0
             crc_part = entry.crc32 if entry.crc32 is not None else 0
             dedup_raw = f"{fname.lower()}|{entry.size}|{crc_part}|{ts_bucket}|{len(bucket)}"
-            item_id = hashlib.sha1(dedup_raw.encode("utf-8")).hexdigest()[:20]
+            item_id = hashlib.sha1(
+                dedup_raw.encode("utf-8", errors="surrogateescape")
+            ).hexdigest()[:20]
             albums_set: Set[str] = {album_name} if album_name else set()
             bucket.append(
                 TakeoutMediaItem(
@@ -581,6 +756,7 @@ def scan_takeout(
     items = [it for bucket in buckets.values() for it in bucket]
     albums_counts: Dict[str, int] = {}
     total_videos = 0
+    live_photos_paired = 0
     json_matched = 0
     json_missing = 0
     dates_restored = 0
@@ -593,6 +769,8 @@ def scan_takeout(
         ext = Path(it.filename).suffix.lower()
         if ext in VIDEO_EXTS:
             total_videos += 1
+        if it.motion_entry is not None:
+            live_photos_paired += 1
         if it.metadata.has_json:
             json_matched += 1
         else:

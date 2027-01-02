@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 
 from synmich.core.checkpoint import Checkpoint
 from synmich.core.migrator import UserSession
+from synmich.logging_setup import redact_secrets
 
 
 def run_audit(
@@ -29,16 +30,59 @@ def run_audit(
     )
 
     for session in sessions:
-        syno_albums = session.syno.list_albums()
+        user_fails = len(unresolved_by_user.get(session.name, {}))
+        try:
+            syno_albums = session.syno.list_albums()
+        except Exception as e:  # noqa: BLE001
+            users_report.append({
+                "user": session.name,
+                "error": f"Synology list_albums failed: {redact_secrets(str(e))}",
+                "syno_timeline_count": None,
+                "immich_asset_count": None,
+                "syno_albums": 0,
+                "immich_albums": 0,
+                "matched_albums": 0,
+                "missing_albums": 0,
+                "mismatch_albums": 0,
+                "empty_immich_albums": [],
+                "unresolved_failures": user_fails,
+                "albums": [],
+            })
+            totals["unresolved_failures"] += user_fails
+            continue
+
         try:
             syno_timeline_count = session.syno.count_items()
         except Exception:  # noqa: BLE001
             syno_timeline_count = None
 
-        # Collect owned + shared albums from Immich, keeping fullest match per name.
+        # Collect owned + shared albums from Immich.
+        # Keep every unique album by id for accurate counts & empty-album
+        # detection, and keep the fullest album per name for Synology matching.
+        all_immich_albums: List[Dict[str, Any]] = []
         immich_by_name: Dict[str, Dict[str, Any]] = {}
         immich_seen = set()
-        lists = [session.immich.list_albums()]
+        try:
+            lists = [session.immich.list_albums()]
+        except Exception as e:  # noqa: BLE001
+            users_report.append({
+                "user": session.name,
+                "error": f"Immich list_albums failed: {redact_secrets(str(e))}",
+                "syno_timeline_count": syno_timeline_count,
+                "immich_asset_count": None,
+                "syno_albums": len(syno_albums),
+                "immich_albums": 0,
+                "matched_albums": 0,
+                "missing_albums": 0,
+                "mismatch_albums": 0,
+                "empty_immich_albums": [],
+                "unresolved_failures": user_fails,
+                "albums": [],
+            })
+            totals["syno_albums"] += len(syno_albums)
+            totals["unresolved_failures"] += user_fails
+            continue
+
         try:
             lists.append(session.immich.list_albums(shared=True))
         except Exception:  # noqa: BLE001
@@ -49,21 +93,24 @@ def run_audit(
                 if not aid or aid in immich_seen:
                     continue
                 immich_seen.add(aid)
+                all_immich_albums.append(a)
                 name = (a.get("albumName") or "").strip()
                 prev = immich_by_name.get(name)
                 if prev is None or (a.get("assetCount", 0) > prev.get("assetCount", 0)):
                     immich_by_name[name] = a
 
+        immich_total: Optional[int] = None
         try:
-            immich_total = (
-                session.immich.search_assets(size=1).get("assets", {}).get("total")
-            )
+            stats_fn = getattr(session.immich, "asset_statistics", None)
+            stats_data = stats_fn() if callable(stats_fn) else None
+            if isinstance(stats_data, dict) and stats_data.get("total") is not None:
+                immich_total = int(stats_data["total"])
         except Exception:  # noqa: BLE001
             immich_total = None
 
         empty_immich = [
             a.get("albumName", "")
-            for a in immich_by_name.values()
+            for a in all_immich_albums
             if a.get("assetCount", 0) == 0
         ]
 
@@ -106,13 +153,12 @@ def run_audit(
                         "delta": 0,
                     })
 
-        user_fails = len(unresolved_by_user.get(session.name, {}))
         users_report.append({
             "user": session.name,
             "syno_timeline_count": syno_timeline_count,
             "immich_asset_count": immich_total,
             "syno_albums": len(syno_albums),
-            "immich_albums": len(immich_by_name),
+            "immich_albums": len(all_immich_albums),
             "matched_albums": matched,
             "missing_albums": missing,
             "mismatch_albums": mismatch,
@@ -122,7 +168,7 @@ def run_audit(
         })
 
         totals["syno_albums"] += len(syno_albums)
-        totals["immich_albums"] += len(immich_by_name)
+        totals["immich_albums"] += len(all_immich_albums)
         totals["matched_albums"] += matched
         totals["missing_albums"] += missing
         totals["mismatch_albums"] += mismatch

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from synmich.core.checkpoint import Checkpoint
 from synmich.core.immich import ImmichClient
 from synmich.core.migrator import MigrationControl, MigrationStats
+from synmich.logging_setup import redact_secrets
 from synmich.sources.takeout_matcher import (
     LIVE_STILL_EXTS,
     LIVE_VIDEO_EXTS,
@@ -73,22 +75,49 @@ def scan_folder(
 ) -> FolderScanSummary:
     """Scan local folders (e.g. Apple Photos export, external HDD) for media & Live Photos."""
     by_dir: Dict[Tuple[Path, Path], List[Path]] = {}
-    for root in paths:
-        root = Path(root).expanduser().resolve()
-        if not root.exists():
+    seen_files: Set[Path] = set()
+
+    for raw_root in paths:
+        try:
+            root = Path(raw_root).expanduser().resolve()
+            if not root.exists():
+                continue
+            is_file = root.is_file()
+        except OSError:
             continue
-        if root.is_file():
+        if is_file:
             if root.suffix.lower() in MEDIA_EXTS and not root.name.startswith("."):
-                by_dir.setdefault((root.parent, root.parent), []).append(root)
+                if root not in seen_files:
+                    seen_files.add(root)
+                    by_dir.setdefault((root.parent, root.parent), []).append(root)
             continue
-        for fp in sorted(root.rglob("*")):
-            if not fp.is_file():
-                continue
-            if any(part.startswith(".") for part in fp.relative_to(root).parts):
-                continue
-            if fp.suffix.lower() not in MEDIA_EXTS:
-                continue
-            by_dir.setdefault((root, fp.parent), []).append(fp)
+
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            # Prune hidden directories (.git, .Spotlight-V100, .Trashes, ...) early.
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            parent = Path(dirpath)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                fp = parent / fname
+                if fp.suffix.lower() not in MEDIA_EXTS:
+                    continue
+                try:
+                    if not fp.is_file():
+                        continue
+                    resolved_fp = fp.resolve()
+                except OSError:
+                    continue
+                if resolved_fp in seen_files:
+                    continue
+                seen_files.add(resolved_fp)
+                by_dir.setdefault((root, parent), []).append(fp)
+
+    # Disambiguate colliding subfolder leaf names (e.g. 2023/Vacances vs 2024/Vacances).
+    leaf_counts: Dict[str, int] = {}
+    for root, parent in by_dir:
+        if albums_from_subfolders and parent != root:
+            leaf_counts[parent.name] = leaf_counts.get(parent.name, 0) + 1
 
     items: List[FolderMediaItem] = []
     live_paired = 0
@@ -99,7 +128,10 @@ def scan_folder(
     for (root, parent), files in sorted(by_dir.items(), key=lambda kv: str(kv[0][1])):
         album_name: Optional[str] = None
         if albums_from_subfolders and parent != root:
-            album_name = parent.name
+            if leaf_counts.get(parent.name, 0) > 1:
+                album_name = " / ".join(parent.relative_to(root).parts)
+            else:
+                album_name = parent.name
 
         stills_by_stem: Dict[str, Path] = {}
         videos_by_stem: Dict[str, Path] = {}
@@ -134,13 +166,21 @@ def scan_folder(
             except OSError:
                 continue
             motion = motion_for_still.get(fp)
+            motion_sz = 0
+            if motion is not None:
+                try:
+                    motion_sz = motion.stat().st_size
+                except OSError:
+                    motion = None
             if motion is not None:
                 live_paired += 1
             if fp.suffix.lower() in VIDEO_EXTS:
                 total_videos += 1
 
             rel = fp.relative_to(root).as_posix() if parent != root else fp.name
-            item_id = hashlib.sha1(f"{rel}|{sz}|{int(ts)}".encode("utf-8")).hexdigest()[:20]
+            item_id = hashlib.sha1(
+                f"{rel}|{sz}|{int(ts)}".encode("utf-8", errors="surrogateescape")
+            ).hexdigest()[:20]
             items.append(
                 FolderMediaItem(
                     item_id=item_id,
@@ -152,7 +192,7 @@ def scan_folder(
                     album=album_name,
                 )
             )
-            total_bytes += sz + (motion.stat().st_size if motion else 0)
+            total_bytes += sz + motion_sz
             if album_name:
                 albums[album_name] = albums.get(album_name, 0) + 1
 
@@ -199,8 +239,9 @@ class FolderMigrator:
         self.share_role = share_role or "editor"
 
     def _log(self, msg: str) -> None:
-        log.info(msg)
-        self.stats.log_message(msg)
+        safe_msg = redact_secrets(msg)
+        log.info(safe_msg)
+        self.stats.log_message(safe_msg)
 
     def scan(self) -> FolderScanSummary:
         return scan_folder(self.paths, albums_from_subfolders=self.albums_from_subfolders)
@@ -211,7 +252,8 @@ class FolderMigrator:
         scope = item.album or "folder"
         existing = self.checkpoint.is_uploaded(self.user_name, item.item_id, source="folder")
         if existing:
-            self.checkpoint.mark_skipped_already_done()
+            if not self.dry_run:
+                self.checkpoint.mark_skipped_already_done()
             self.stats.bump("skipped")
             return existing, item.album
         if self.dry_run:
@@ -220,13 +262,14 @@ class FolderMigrator:
 
         live_video_id: Optional[str] = None
         if item.motion_path is not None:
+            motion_ext = item.motion_path.suffix or ".MOV"
             started = time.perf_counter()
             live_video_id, _, motion_err = self.immich.upload_asset(
                 item.motion_path,
                 device_id=f"folder-{self.user_name}",
                 device_asset_id=f"folder_{self.user_name}_{item.item_id}_motion",
                 file_created_at=item.created_ts,
-                original_filename=f"{Path(item.filename).stem}.MOV",
+                original_filename=f"{Path(item.filename).stem}{motion_ext}",
                 visibility="hidden",
                 expected_type="VIDEO",
             )
@@ -282,25 +325,25 @@ class FolderMigrator:
         self.stats.current_album = "Scanning local folder..."
         self._log(f"🔎 Scanning local folder(s) for {self.user_name}...")
 
-        summary = self.scan()
-        items = summary.items
-        self._log(
-            f"📁 Found {summary.total_media} media ({summary.live_photos_paired} Live Photos, "
-            f"{len(summary.albums)} subfolder albums)"
-        )
-
-        if self.retry_failed_only:
-            failed_ids = self.checkpoint.failed_item_ids(source="folder", user=self.user_name)
-            items = [it for it in items if it.item_id in failed_ids]
-            self._log(f"↻ Retry failed only: {len(items)} item(s)")
-
-        self.stats.current_step = "folder_upload"
-        self.stats.current_album = "Local Folder Import"
-        self.stats.albums_total = len(summary.albums)
-        self.stats.begin_items(len(items))
-
         album_assets: Dict[str, List[str]] = {}
         try:
+            summary = self.scan()
+            items = summary.items
+            self._log(
+                f"📁 Found {summary.total_media} media ({summary.live_photos_paired} Live Photos, "
+                f"{len(summary.albums)} subfolder albums)"
+            )
+
+            if self.retry_failed_only:
+                failed_ids = self.checkpoint.failed_item_ids(source="folder", user=self.user_name)
+                items = [it for it in items if it.item_id in failed_ids]
+                self._log(f"↻ Retry failed only: {len(items)} item(s)")
+
+            self.stats.current_step = "folder_upload"
+            self.stats.current_album = "Local Folder Import"
+            self.stats.albums_total = len(summary.albums)
+            self.stats.begin_items(len(items))
+
             if self.workers <= 1:
                 for it in items:
                     if not self.control.check():
@@ -308,25 +351,53 @@ class FolderMigrator:
                     aid, alb = self._process_one(it)
                     if aid and alb:
                         album_assets.setdefault(alb, []).append(aid)
-                    self.stats.items_done += 1
-            else:
-                with ThreadPoolExecutor(max_workers=self.workers) as ex:
-                    futs = {}
-                    for it in items:
-                        if not self.control.check():
-                            break
-                        futs[ex.submit(self._process_one, it)] = it
-                    for fut in as_completed(futs):
-                        it = futs[fut]
-                        try:
-                            aid, alb = fut.result()
-                        except Exception as e:  # noqa: BLE001
-                            self._log(f"✖ {it.filename}: {e}")
-                            self.stats.bump("failed")
-                            aid, alb = None, None
-                        if aid and alb:
-                            album_assets.setdefault(alb, []).append(aid)
+                    if not self.control.stop_requested or aid is not None:
                         self.stats.items_done += 1
+            else:
+                max_in_flight = max(self.workers * 4, 8)
+                ex = ThreadPoolExecutor(max_workers=self.workers)
+                in_flight: Dict[object, FolderMediaItem] = {}
+                idx = 0
+                try:
+                    while idx < len(items) or in_flight:
+                        while idx < len(items) and len(in_flight) < max_in_flight:
+                            if not self.control.check():
+                                break
+                            it = items[idx]
+                            idx += 1
+                            in_flight[ex.submit(self._process_one, it)] = it
+                        if not in_flight:
+                            break
+                        done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            it = in_flight.pop(fut)
+                            try:
+                                aid, alb = fut.result()
+                            except Exception as e:  # noqa: BLE001
+                                self._log(f"✖ {it.filename}: {e}")
+                                self.checkpoint.mark_failed(
+                                    self.user_name,
+                                    it.item_id,
+                                    str(e),
+                                    filename=it.filename,
+                                    scope_key=it.album or "folder",
+                                    source="folder",
+                                )
+                                self.stats.bump("failed")
+                                aid, alb = None, None
+                            if aid and alb:
+                                album_assets.setdefault(alb, []).append(aid)
+                            if not self.control.stop_requested or aid is not None:
+                                self.stats.items_done += 1
+                        if self.control.stop_requested:
+                            for pending_fut in list(in_flight.keys()):
+                                pending_fut.cancel()
+                            break
+                except KeyboardInterrupt:
+                    self.control.stop()
+                    raise
+                finally:
+                    ex.shutdown(wait=True, cancel_futures=True)
 
             if self.control.check() and not self.dry_run and album_assets:
                 self.stats.current_step = "folder_albums"
@@ -351,7 +422,6 @@ class FolderMigrator:
                         self._log(f"✖ Album '{alb_name}': {e}")
 
             self.stats.current_step = "done" if self.control.check() else "stopped"
+            return summary
         finally:
             self.immich.close()
-
-        return summary

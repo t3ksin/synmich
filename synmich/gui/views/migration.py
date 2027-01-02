@@ -313,6 +313,10 @@ class MigrationView(ctk.CTkFrame):
             log.exception("Migration crashed in GUI")
             self.stats.log_message(f"Migration crashed: {e}")
         finally:
+            try:
+                migrator.checkpoint.close()
+            except Exception:  # noqa: BLE001
+                pass
             self.stats.current_step = "done"
 
     def _poll(self):

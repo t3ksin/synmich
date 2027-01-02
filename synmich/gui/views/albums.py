@@ -140,8 +140,9 @@ class AlbumsView(ctk.CTkFrame):
                         seen.add(aid)
                         info["albums"].append((client, a))
         except Exception as e:  # noqa: BLE001
-            self.after(0, lambda: (self._busy(False), self.status.configure(
-                text=f"Failed: {e}", text_color=W.RED)))
+            err_msg = str(e)
+            self.after(0, lambda msg=err_msg: (self._busy(False), self.status.configure(
+                text=f"Failed: {msg}", text_color=W.RED)))
             return
         self.after(0, lambda: self._populate(groups))
 

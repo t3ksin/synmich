@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 import sys
 from typing import List, Optional
@@ -25,7 +26,17 @@ def _pick_port(preferred: int = 8765) -> int:
 
 
 def _configure_utf8_stdio() -> None:
-    """Avoid cp1252 UnicodeEncodeError on Windows legacy consoles."""
+    """Avoid cp1252 UnicodeEncodeError and None stdio crashes in windowed mode."""
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            pass
+    if sys.stderr is None:
+        try:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        except OSError:
+            pass
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if callable(reconfigure):
@@ -37,7 +48,9 @@ def _configure_utf8_stdio() -> None:
 
 def main(argv: Optional[List[str]] = None) -> int:
     _configure_utf8_stdio()
-    args = sys.argv[1:] if argv is None else list(argv)
+    raw_args = sys.argv[1:] if argv is None else list(argv)
+    # macOS LaunchServices may pass a legacy `-psn_*` process serial number arg.
+    args = [a for a in raw_args if not a.startswith("-psn_")]
     if not args:
         from synmich.web.server import run_web_server
 

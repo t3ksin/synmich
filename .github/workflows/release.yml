@@ -76,6 +76,24 @@ jobs:
         shell: pwsh
         run: |
           .\dist\synmich\synmich.exe --version
+          python -c "
+          import subprocess, time, urllib.request, json
+          p = subprocess.Popen([r'.\dist\synmich\synmich.exe', 'web', '--host', '127.0.0.1', '--port', '18765', '--no-browser'])
+          try:
+              for _ in range(40):
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:18765/api/health', timeout=1) as r:
+                          d = json.loads(r.read())
+                          assert d['status'] == 'ok'
+                          break
+                  except Exception:
+                      time.sleep(0.25)
+              else:
+                  raise RuntimeError('Web UI failed to start on Windows')
+          finally:
+              p.terminate()
+              p.wait(timeout=5)
+          "
 
       - name: Sign & notarize macOS app (when Apple secrets are configured)
         if: runner.os == 'macOS'
@@ -86,8 +104,8 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [ -z "$APPLE_CERTIFICATE_P12_BASE64" ] || [ -z "$APPLE_ID" ]; then
-            echo "Apple signing secrets not configured; skipping codesign/notarization."
+          if [ -z "$APPLE_CERTIFICATE_P12_BASE64" ] || [ -z "$APPLE_CERTIFICATE_PASSWORD" ] || [ -z "$APPLE_ID" ] || [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            echo "Apple signing secrets not fully configured; skipping codesign/notarization."
             exit 0
           fi
 
@@ -103,7 +121,11 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN"
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
 
-          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+          if [ -z "$IDENTITY" ]; then
+            echo "ERROR: Developer ID Application identity not found in imported .p12" >&2
+            exit 1
+          fi
           echo "Signing with identity: $IDENTITY"
 
           find dist/Synmich.app/Contents -type f \( -name "*.so" -o -name "*.dylib" -o -perm -111 \) | while IFS= read -r bin; do
@@ -143,7 +165,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
-          Compress-Archive -Path dist\synmich\* -DestinationPath "release-assets\${{ matrix.artifact }}.zip"
+          Compress-Archive -Path dist\synmich -DestinationPath "release-assets\${{ matrix.artifact }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:

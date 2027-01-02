@@ -42,9 +42,13 @@ def _check_system() -> List[tuple]:
     else:
         results.append(("warn", "OS", f"Unknown ({sys.platform})"))
 
-    # Disk space
-    home = Path.home()
-    total, used, free = shutil.disk_usage(home)
+    # Disk space (check config dir so Docker /config mount is measured accurately)
+    from synmich.config import get_config_dir
+
+    disk_target = get_config_dir(create=False)
+    while not disk_target.exists() and disk_target.parent != disk_target:
+        disk_target = disk_target.parent
+    total, used, free = shutil.disk_usage(disk_target)
     free_gb = free / (1024 ** 3)
     if free_gb < 1:
         results.append(("error", "Free disk", f"{free_gb:.1f} GB (critically low)"))
@@ -99,8 +103,10 @@ def _check_synology(config: Dict[str, Any]) -> List[tuple]:
     verify_ssl = config.get("synology", {}).get("verify_ssl", False)
 
     if not syno_url:
-        results.append(("error", "Synology URL", "Not configured"))
+        results.append(("warn", "Synology URL", "Not configured (Takeout/Folder-only mode)"))
         return results
+    if "://" not in syno_url:
+        syno_url = "http://" + syno_url
 
     results.append(("ok", "Synology URL", syno_url))
 
@@ -109,24 +115,27 @@ def _check_synology(config: Dict[str, Any]) -> List[tuple]:
         username = u.get("syno_username", u.get("synology", {}).get("username", ""))
         password = u.get("syno_password", u.get("synology", {}).get("password", ""))
 
+        if not username and not password and u.get("immich_api_key"):
+            results.append(("ok", f"  {name}", "Immich/Takeout-only (no Synology login)"))
+            continue
         if not username or not password:
             results.append(("error", f"  {name}", "Missing credentials"))
             continue
 
+        client = SynologyClient(syno_url, verify_ssl=verify_ssl)
         try:
-            client = SynologyClient(syno_url, verify_ssl=verify_ssl)
             # Use lambda that returns empty to skip OTP prompt during doctor
             if client.login(username, password, otp_provider=lambda u: ""):
                 results.append(("ok", f"  {name}", "Connected"))
-                client.logout()
             else:
-                # Maybe 2FA required and we provided empty OTP
                 results.append((
                     "warn", f"  {name}",
                     "Login failed (2FA may be required - run migrate to test)",
                 ))
         except Exception as e:
             results.append(("error", f"  {name}", str(e)[:60]))
+        finally:
+            client.logout()
 
     return results
 
@@ -271,7 +280,8 @@ def _check_checkpoints() -> List[tuple]:
                 ))
     except (ImportError, AttributeError):
         # Legacy checkpoint
-        legacy = Path.home() / ".config/synmich/checkpoint.json"
+        from synmich.config import get_checkpoint_file
+        legacy = get_checkpoint_file()
         if legacy.exists():
             results.append(("warn", "Checkpoint", "Legacy format (will be migrated on next run)"))
         else:

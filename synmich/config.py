@@ -2,22 +2,30 @@
 
 import copy
 import os
+import stat
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import yaml
 
+_CONFIG_LOCK = threading.RLock()
 
-def get_config_dir() -> Path:
+
+def get_config_dir(create: bool = True) -> Path:
     """Return the config dir based on OS."""
     if os.name == "nt":  # Windows
-        base = Path(os.environ.get("APPDATA", "~/.config"))
+        base = Path(os.environ.get("APPDATA") or "~/.config")
     else:
-        base = Path(
-            os.environ.get("XDG_CONFIG_HOME", "~/.config")
-        )
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config")
     path = base.expanduser() / "synmich"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path, stat.S_IRWXU)
+        except OSError:
+            pass
     return path
 
 
@@ -73,6 +81,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         # Opt in to uploading unmatched photos (may create external duplicates).
         "external_library_fallback_upload": False,
         "include_shared_space": True,
+        "sync_metadata": True,
         # Name of the user who becomes owner of Shared Space photos
         "shared_space_owner": "",
         # Default Immich role for users with "view" permission on Syno
@@ -127,11 +136,12 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
     (execution, filters, albums_mode, …) instead of KeyError.
     """
     if path is None:
-        path = get_config_file()
+        path = get_config_dir(create=False) / "config.yaml"
     if not path.exists():
         return {}
-    with open(path) as f:
-        data = yaml.safe_load(f) or {}
+    with _CONFIG_LOCK:
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f) or {}
     if not isinstance(data, dict):
         return copy.deepcopy(DEFAULT_CONFIG)
     return _deep_merge(copy.deepcopy(DEFAULT_CONFIG), data)
@@ -140,18 +150,42 @@ def load_config(path: Optional[Path] = None) -> Dict[str, Any]:
 def save_config(
     data: Dict[str, Any], path: Optional[Path] = None
 ) -> None:
-    """Save config as YAML."""
+    """Save config atomically as UTF-8 YAML with 0600 permissions."""
     if path is None:
         path = get_config_file()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w") as f:
-        yaml.safe_dump(
-            data,
-            f,
-            default_flow_style=False,
-            sort_keys=False,
-            allow_unicode=True,
+    serialized = yaml.safe_dump(
+        data,
+        default_flow_style=False,
+        sort_keys=False,
+        allow_unicode=True,
+    )
+    with _CONFIG_LOCK:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=".config-",
+            suffix=".tmp",
         )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(serialized)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except OSError:
+                    pass
+            try:
+                os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            os.replace(str(tmp_path), str(path))
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
 
 def validate_config(data: Dict[str, Any]) -> List[str]:

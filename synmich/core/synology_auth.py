@@ -168,9 +168,18 @@ def login_with_2fa(
                 save_device_token(username, base_url, new_did)
             return sid
 
-        # Invalid token -> clear it and fall back to the standard flow
-        log.info("Synology: device token rejected, falling back to OTP flow")
-        clear_device_token(username, base_url)
+        # Only clear the saved device token when Synology explicitly rejects it
+        # for 2FA (403/404/406). Transient errors (e.g. 100 internal error, 407
+        # IP auto-block) must NOT wipe a valid trusted device token.
+        err_code = (r.get("error") or {}).get("code", 0)
+        if err_code in (403, 404, 406):
+            log.info("Synology: device token rejected (code %s), falling back to OTP flow", err_code)
+            clear_device_token(username, base_url)
+        else:
+            raise LoginFailed(
+                err_code,
+                _ERROR_MESSAGES.get(err_code, "Login failed with saved device token"),
+            )
 
     # 2. Basic login (no OTP, no token)
     r = _login_attempt(

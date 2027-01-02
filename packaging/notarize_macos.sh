@@ -15,16 +15,22 @@
 set -euo pipefail
 
 PROFILE="${1:-synmich-notary}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$ROOT_DIR"
+
+ARCH="$(uname -m)"
 APP="dist/Synmich.app"
 ENTITLEMENTS="packaging/entitlements.plist"
-OUT_ZIP="dist/Synmich-macos-arm64.zip"
+OUT_ZIP="dist/Synmich-macos-${ARCH}.zip"
 
 if [ ! -d "$APP" ]; then
   echo "Building $APP with PyInstaller..."
-  .venv/bin/pyinstaller --clean --noconfirm packaging/synmich.spec
+  PYINSTALLER_BIN="${PYINSTALLER_BIN:-.venv/bin/pyinstaller}"
+  "$PYINSTALLER_BIN" --clean --noconfirm packaging/synmich.spec
 fi
 
-IDENTITY="${APPLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')}"
+IDENTITY="${APPLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/' || true)}"
 if [ -z "$IDENTITY" ]; then
   echo "ERROR: No 'Developer ID Application' certificate found in Keychain." >&2
   echo "Create one in Xcode -> Settings -> Accounts -> Manage Certificates -> + -> Developer ID Application." >&2

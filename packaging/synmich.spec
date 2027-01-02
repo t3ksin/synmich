@@ -8,6 +8,9 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).parent
+sys.path.insert(0, str(ROOT))
+from synmich import __version__ as SYNMICH_VERSION
+
 SIGN_IDENTITY = os.environ.get("APPLE_SIGN_IDENTITY") or None
 ENTITLEMENTS = str(ROOT / "packaging" / "entitlements.plist")
 ICON_MAC = str(ROOT / "packaging" / "synmich.icns")
@@ -81,7 +84,7 @@ if sys.platform == "darwin":
         icon=ICON_MAC,
         bundle_identifier="com.t3ksin.synmich",
         info_plist={
-            "CFBundleShortVersionString": "3.0.0",
+            "CFBundleShortVersionString": SYNMICH_VERSION,
             "CFBundleDisplayName": "Synmich",
             "NSHighResolutionCapable": True,
         },

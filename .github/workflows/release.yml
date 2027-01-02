@@ -209,5 +209,5 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" all-assets/* --clobber
           else
-            gh release create "$TAG" all-assets/* --title "$TAG" --generate-notes
+            gh release create "$TAG" all-assets/* --title "$TAG" --generate-notes --draft
           fi

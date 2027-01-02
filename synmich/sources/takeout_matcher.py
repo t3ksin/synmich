@@ -174,6 +174,14 @@ class TakeoutScanSummary:
 
 
 _TAKEOUT_ROOT_RE = re.compile(r"^takeout(?:[-_\s]\d+)?$", re.IGNORECASE)
+_ALBUM_METADATA_FILES = {
+    "metadata.json",
+    "métadonnées.json",
+    "metadaten.json",
+    "metadati.json",
+    "metadatos.json",
+    "metadados.json",
+}
 
 
 def _nfc(text: str) -> str:
@@ -436,8 +444,8 @@ def scan_takeout(
         ext = Path(fname).suffix.lower()
 
         if ext == ".json":
-            low_name = fname.lower()
-            if low_name == "metadata.json" and folder:
+            low_name = _nfc(fname).lower()
+            if low_name in _ALBUM_METADATA_FILES and folder:
                 try:
                     adata = json.loads(entry.read_bytes().decode("utf-8", errors="replace"))
                     title = (adata.get("title") or "").strip()

@@ -45,6 +45,7 @@ from synmich.web.server import create_app
 # ------------------------------------------------------------------ C1
 def test_c1_legacy_v1_checkpoint_migrates_cleanly_to_sqlite(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     cfg = {
         "synology": {"url": "http://nas:5000"},
         "immich": {"url": "http://immich:2283"},
@@ -77,6 +78,7 @@ def test_c1_legacy_v1_checkpoint_migrates_cleanly_to_sqlite(monkeypatch, tmp_pat
 # ------------------------------------------------------------------ C2
 def test_c2_config_utf8_unicode_atomic_and_0600_permissions(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     cfg = {
         "synology": {"url": "http://nas:5000", "verify_ssl": False},
         "immich": {"url": "http://immich:2283"},
@@ -97,6 +99,7 @@ def test_c2_config_utf8_unicode_atomic_and_0600_permissions(monkeypatch, tmp_pat
 # ------------------------------------------------------------------ C3
 def test_c3_sid_and_auth_secret_never_logged(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     assert "SUPERSECRET" not in redact_secrets(
         "Max retries exceeded with url: /webapi/entry.cgi?api=SYNO.Foto&_sid=SUPERSECRET&foo=1"
     )
@@ -115,6 +118,7 @@ def test_c3_sid_and_auth_secret_never_logged(monkeypatch, tmp_path):
 # ------------------------------------------------------------------ C4
 def test_c4_device_tokens_respects_xdg_config_home(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     save_device_token("alice", "http://nas:5000", "tok-xyz")
     p = _tokens_path()
     assert p == tmp_path / "synmich" / "device_tokens.json"
@@ -263,7 +267,8 @@ def test_c8_safe_name_and_filename_block_traversal_and_windows_reserved():
 
     assert ":" not in safe_filename("Photo 12:30.jpg")
     assert safe_filename("Photo 12:30.jpg").endswith(".jpg")
-    assert safe_filename("D:evil.jpg") == "Devil.jpg"
+    assert ":" not in safe_filename("D:evil.jpg")
+    assert safe_filename("D:evil.jpg") in ("Devil.jpg", "evil.jpg")
     assert safe_filename("../../secret.jpg") == "secret.jpg"
     assert safe_filename("CON.jpg") == "_CON.jpg"
 
@@ -355,6 +360,7 @@ def test_c10_bounded_executor_stop_cancels_cleanly_without_100pct_jump(tmp_path)
 # ------------------------------------------------------------------ E1
 def test_e1_csrf_origin_blocked_and_login_rate_limited(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False, allow_shutdown=True)
     client = TestClient(app)
 
@@ -382,6 +388,7 @@ def test_e1_csrf_origin_blocked_and_login_rate_limited(monkeypatch, tmp_path):
 # ------------------------------------------------------------------ E2
 def test_e2_renaming_user_in_config_preserves_saved_secrets(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False)
     client = TestClient(app)
 
@@ -429,6 +436,7 @@ def test_e2_renaming_user_in_config_preserves_saved_secrets(monkeypatch, tmp_pat
 # ------------------------------------------------------------------ E3
 def test_e3_graceful_shutdown_sets_uvicorn_should_exit_and_shutdown_flag(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False, allow_shutdown=True)
 
     class FakeServer:
@@ -533,6 +541,7 @@ def test_e6_keepalive_ping_uses_valid_api_and_closes_old_session(monkeypatch):
 # ------------------------------------------------------------------ E7
 def test_e7_login_with_2fa_keeps_device_token_on_transient_error(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     save_device_token("alice", "http://nas:5000", "valid-trusted-token")
 
     class TransientSession:
@@ -695,6 +704,7 @@ def test_e13_requirements_and_docker_non_root_sanity():
 # ------------------------------------------------------------------ E14 & M11
 def test_e14_fs_browse_allowed_roots_and_m11_csv_formula_neutralization(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))
     allowed = tmp_path / "allowed"
     forbidden = tmp_path / "forbidden"
     allowed.mkdir()

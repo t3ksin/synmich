@@ -190,6 +190,7 @@ def test_folder_importer_pairs_live_photos_creates_albums_and_shares(tmp_path):
 
 def test_takeout_album_sharing_and_folder_scan_api(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "cfg"))
     # Takeout album sharing
     tk_dir = tmp_path / "Takeout" / "Google Photos" / "SharedTrip"
     tk_dir.mkdir(parents=True)

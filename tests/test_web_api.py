@@ -13,6 +13,7 @@ from synmich.web.server import create_app
 
 def test_health_and_static_index(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False)
     client = TestClient(app)
 
@@ -27,6 +28,7 @@ def test_health_and_static_index(monkeypatch, tmp_path):
 
 def test_auth_middleware_enforces_password(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=True, password="secret-password")
     client = TestClient(app)
 
@@ -43,6 +45,7 @@ def test_auth_middleware_enforces_password(monkeypatch, tmp_path):
 
 def test_config_roundtrip_preserves_secrets_when_blank(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False)
     client = TestClient(app)
 
@@ -76,6 +79,7 @@ def test_config_roundtrip_preserves_secrets_when_blank(monkeypatch, tmp_path):
 
 def test_state_failures_duplicates_and_csv_endpoints(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     app = create_app(require_auth=False)
     client = TestClient(app)
 
@@ -109,6 +113,7 @@ def test_state_failures_duplicates_and_csv_endpoints(monkeypatch, tmp_path):
 
 def test_takeout_scan_and_fs_browse_endpoints(monkeypatch, tmp_path):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     zp = tmp_path / "takeout-001.zip"
     with zipfile.ZipFile(zp, "w") as zf:
         zf.writestr("Takeout/Google Photos/Trip/a.jpg", b"\xff\xd8\xffDATA")

@@ -33,6 +33,7 @@ def test_config_hash_changes_when_user_added():
 
 def test_checkpoint_path_uses_hash(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("APPDATA", str(tmp_path))
     cfg = {
         "synology": {"url": "http://nas:5000"},
         "immich": {"url": "http://immich:2283"},

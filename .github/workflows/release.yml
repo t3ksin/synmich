@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             artifact: Synmich-macos-arm64
             archive: zip
           - os: windows-latest

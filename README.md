@@ -331,12 +331,13 @@ Built to move a real, messy, decade-old library, synmich is validated against it
 
 ## 🗺️ Roadmap
 
-- [ ] Google Takeout import (bring legacy Google Photos in alongside Synology)
-- [ ] Scheduled / incremental sync
-- [ ] One-click packaged builds of the GUI (no Python needed)
-- [ ] Selective per-album backup presets
+- [x] Google Takeout import (bring legacy Google Photos in alongside Synology) — **v3.0.0**
+- [x] Scheduled / incremental sync (`synmich sync` + Web UI / Docker scheduler) — **v3.0.0**
+- [x] One-click packaged builds of the GUI (no Python needed — macOS / Windows / Linux) — **v3.0.0**
+- [x] Selective per-album backup presets — **v3.0.0**
+- [x] Local folder / Apple Photos export import + Synology ↔ Immich Audit — **v3.0.0**
 
-Shipped in 2.0: the **GUI**, **local backup**, **shared-album modes**, **2FA device tokens** and a scoped **Reset**.
+Shipped in 3.0: the **Web UI (Docker & local)**, **Google Takeout**, **Local Folder / Apple Photos**, **SQLite checkpoint + Retry failed only**, **Scheduled/incremental sync**, **Audit**, **Backup presets**, and **standalone executables**.
 
 ---
 

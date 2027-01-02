@@ -100,6 +100,11 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "paths": {
         "work_dir": "./synmich_backup",
     },
+    "schedule": {
+        "enabled": False,
+        "interval_hours": 24,
+    },
+    "backup_presets": [],
 }
 
 

@@ -85,8 +85,9 @@
         <nav class="tabs" role="tablist" aria-label="Operations">
           <button class="tab active" data-tab="synology" data-accent="green" role="tab" aria-selected="true">Synology to Immich</button>
           <button class="tab" data-tab="takeout" data-accent="purple" role="tab" aria-selected="false">Google Takeout</button>
+          <button class="tab" data-tab="folder" data-accent="cyan" role="tab" aria-selected="false">Local Folder / Apple</button>
           <button class="tab" data-tab="backup" data-accent="blue" role="tab" aria-selected="false">Synology to local</button>
-          <button class="tab" data-tab="albums" data-accent="amber" role="tab" aria-selected="false">Immich Albums</button>
+          <button class="tab" data-tab="albums" data-accent="amber" role="tab" aria-selected="false">Immich &amp; Audit</button>
           <button class="tab" data-tab="failures" data-accent="red" role="tab" aria-selected="false">
             Failures &amp; Duplicates
             <span id="nav-fail-badge" class="tab-badge hidden">0</span>
@@ -137,6 +138,10 @@
                 <input id="opt-external" type="checkbox" />
                 <span>Photos already in Immich via an external library (link only; unmatched reported for retry)</span>
               </label>
+              <label class="check-row">
+                <input id="opt-sync-metadata" type="checkbox" checked />
+                <span>Sync Synology descriptions and favorites to Immich</span>
+              </label>
             </div>
 
             <div class="workers-row">
@@ -164,7 +169,24 @@
 
           <div class="action-bar">
             <button id="btn-start-syno" type="button" class="btn btn-green btn-lg">START MIGRATION</button>
+            <button id="btn-sync-syno" type="button" class="btn btn-blue btn-lg">SYNC NEW ONLY</button>
             <button id="btn-retry-syno" type="button" class="btn btn-amber btn-lg hidden">RETRY FAILED ONLY (<span id="retry-syno-count">0</span>)</button>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Scheduled Incremental Sync</h2>
+              <span id="schedule-status" class="muted" style="font-size: 12px;">Disabled</span>
+            </div>
+            <div class="row-actions">
+              <label class="check-row">
+                <input id="sched-enabled" type="checkbox" />
+                <span>Auto-sync new photos every</span>
+              </label>
+              <input id="sched-hours" type="text" class="input-sm" value="24" style="width: 64px; text-align: center;" />
+              <span class="muted">hour(s)</span>
+              <button id="btn-save-schedule" type="button" class="btn btn-blue btn-sm">Save schedule</button>
+            </div>
           </div>
         </section>
 
@@ -179,16 +201,22 @@
             <h2 class="card-title">Source &amp; Target Account</h2>
             <div class="field-row">
               <div class="field grow">
-                <label for="takeout-path">Folder containing Takeout .zip archives (or extracted folder)</label>
+                <label for="takeout-path">Takeout .zip folder(s) or extracted Takeout / Takeout-2 / Takeout-3 folders</label>
                 <div class="input-with-btn">
-                  <input id="takeout-path" type="text" placeholder="/takeout or /Users/.../Downloads/Takeout" />
-                  <button id="btn-browse-takeout" type="button" class="btn btn-blue">Browse…</button>
+                  <input id="takeout-path" type="text" placeholder="/takeout or /Users/.../Desktop/Takeout" />
+                  <button id="btn-browse-takeout" type="button" class="btn btn-blue">+ Add folder…</button>
                 </div>
+                <div id="takeout-paths-list" class="chip-list" style="margin-top: 6px;"></div>
               </div>
               <div class="field" style="min-width: 210px;">
                 <label for="takeout-user">Target Immich user</label>
                 <select id="takeout-user"></select>
               </div>
+            </div>
+
+            <div class="field" style="margin-top: 6px;">
+              <label>Share imported albums with (optional)</label>
+              <div id="takeout-share-users" class="row-actions"></div>
             </div>
 
             <div class="options-grid" style="margin-top: 12px;">
@@ -231,11 +259,82 @@
           </div>
         </section>
 
+        <!-- TAB 2B: Local Folder / Apple Photos Export -->
+        <section id="panel-folder" class="tab-panel">
+          <div class="panel-header">
+            <h1>Local Folder / Apple Photos Export</h1>
+            <p class="muted">Import any local directory (Apple Photos export, external drive, SD card) into Immich with automatic Live Photo pairing and optional subfolder-to-album creation.</p>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Source Folders &amp; Target Account</h2>
+            <div class="field-row">
+              <div class="field grow">
+                <label for="folder-path">Local media folder(s)</label>
+                <div class="input-with-btn">
+                  <input id="folder-path" type="text" placeholder="/Users/.../Pictures/AppleExport" />
+                  <button id="btn-browse-folder" type="button" class="btn btn-blue">+ Add folder…</button>
+                </div>
+                <div id="folder-paths-list" class="chip-list" style="margin-top: 6px;"></div>
+              </div>
+              <div class="field" style="min-width: 210px;">
+                <label for="folder-user">Target Immich user</label>
+                <select id="folder-user"></select>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top: 6px;">
+              <label>Share imported albums with (optional)</label>
+              <div id="folder-share-users" class="row-actions"></div>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="folder-subfolders-albums" type="checkbox" checked />
+                <span>Create one Immich album per subfolder</span>
+              </label>
+            </div>
+            <div class="workers-row">
+              <label for="folder-workers">Workers: <strong id="folder-workers-val">4</strong></label>
+              <input id="folder-workers" type="range" min="1" max="16" value="4" />
+            </div>
+
+            <div class="row-actions" style="margin-top: 14px;">
+              <button id="btn-folder-scan" type="button" class="btn btn-cyan">Scan &amp; Preview (Dry-run)</button>
+              <span id="folder-scan-status" class="muted"></span>
+            </div>
+          </div>
+
+          <div id="folder-preview-card" class="card hidden">
+            <h2 class="card-title">Folder Preview</h2>
+            <div id="folder-preview-grid" class="kpi-grid"></div>
+            <div id="folder-albums-preview" class="chip-list"></div>
+          </div>
+
+          <div class="action-bar">
+            <button id="btn-start-folder" type="button" class="btn btn-cyan btn-lg">START FOLDER IMPORT</button>
+            <button id="btn-retry-folder" type="button" class="btn btn-amber btn-lg hidden">RETRY FAILED FOLDER (<span id="retry-folder-count">0</span>)</button>
+          </div>
+        </section>
+
         <!-- TAB 3: Synology to local -->
         <section id="panel-backup" class="tab-panel">
           <div class="panel-header">
             <h1>Synology to local</h1>
             <p class="muted">Download Synology Photos albums and timelines to a local folder with SQLite resume (no Immich required).</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Backup Presets</h2>
+              <div class="row-actions">
+                <select id="backup-preset-select" class="input-sm">
+                  <option value="">-- Select a saved preset --</option>
+                </select>
+                <button id="btn-save-preset" type="button" class="btn btn-green btn-sm">Save preset…</button>
+                <button id="btn-delete-preset" type="button" class="btn btn-red btn-sm">Delete</button>
+              </div>
+            </div>
           </div>
 
           <div class="card">
@@ -250,6 +349,13 @@
             </div>
 
             <div class="options-grid" style="margin-top: 12px;">
+              <div>
+                <div class="opt-label">Albums to back up</div>
+                <div class="segmented" data-group="backup-albums-mode">
+                  <button type="button" class="seg active" data-value="all">All albums</button>
+                  <button type="button" class="seg" data-value="select">Specific albums</button>
+                </div>
+              </div>
               <div>
                 <div class="opt-label">Shared albums</div>
                 <div class="segmented" data-group="backup-owner-mode">
@@ -267,16 +373,46 @@
             </div>
           </div>
 
+          <div id="backup-albums-card" class="card hidden">
+            <div class="card-head">
+              <h2 class="card-title">Select Backup Albums</h2>
+              <div class="row-actions">
+                <button id="btn-load-backup-albums" type="button" class="btn btn-blue btn-sm">Load albums</button>
+                <span id="backup-sel-count" class="badge badge-green">0 selected</span>
+                <input id="backup-album-search" type="search" class="input-sm" placeholder="Filter albums…" />
+                <button id="btn-backup-check-all" type="button" class="btn btn-grey btn-sm">Check all</button>
+                <button id="btn-backup-uncheck-all" type="button" class="btn btn-grey btn-sm">Uncheck all</button>
+              </div>
+            </div>
+            <div id="backup-albums-box" class="albums-box">
+              <p class="muted">Click "Load albums" to pick specific albums for this backup or preset.</p>
+            </div>
+          </div>
+
           <div class="action-bar">
             <button id="btn-start-backup" type="button" class="btn btn-blue btn-lg">START LOCAL BACKUP</button>
           </div>
         </section>
 
-        <!-- TAB 4: Immich Album Manager -->
+        <!-- TAB 4: Immich Album Manager & Audit -->
         <section id="panel-albums" class="tab-panel">
           <div class="panel-header">
-            <h1>Immich Album Manager</h1>
-            <p class="muted">Browse and rename existing Immich albums per user (read &amp; rename only — albums are never deleted).</p>
+            <h1>Immich Albums &amp; Synology Audit</h1>
+            <p class="muted">Browse/rename Immich albums or run a per-album Synology ↔ Immich audit to detect missing or incomplete albums and repair them with Sync.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Synology ↔ Immich Audit</h2>
+              <div class="row-actions">
+                <button id="btn-run-audit" type="button" class="btn btn-green btn-sm">Run Audit</button>
+                <button id="btn-audit-repair" type="button" class="btn btn-blue btn-sm hidden">Repair via Sync</button>
+              </div>
+            </div>
+            <div id="audit-summary" class="kpi-grid hidden"></div>
+            <div id="audit-box" class="albums-box">
+              <p class="muted">Click "Run Audit" to compare every Synology album against Immich.</p>
+            </div>
           </div>
 
           <div class="card">
@@ -311,6 +447,7 @@
                   <option value="">All sources</option>
                   <option value="synology">Synology</option>
                   <option value="takeout">Google Takeout</option>
+                  <option value="folder">Local Folder</option>
                 </select>
                 <input id="report-search" type="search" class="input-sm" placeholder="Search filename / error…" />
                 <button id="btn-refresh-report" type="button" class="btn btn-blue btn-sm">Refresh</button>

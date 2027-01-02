@@ -14,13 +14,30 @@
   when exposed on a LAN. The legacy Tkinter UI remains accessible via
   `synmich gui --legacy-tk`.
 - **Google Takeout → Immich (`synmich takeout` & Web UI tab).** Stream
-  multiple split Google Takeout `.zip` archives (or extracted folders)
-  directly into Immich without decompressing everything upfront. Handles
-  cross-ZIP JSON sidecars, `.supplemental-metadata.json`, 46-character
-  truncation, `(1)` numbered duplicates, multilingual `-edited` suffixes and
-  year folders, Trash filtering, Archive/Favorite/GPS/Description metadata
-  restoration (`PUT /api/assets/{id}`), album deduplication, Live Photo
-  pairing, and a fast Dry-run preview.
+  multiple split Google Takeout `.zip` archives or Safari-extracted folders
+  (`Takeout`, `Takeout-2`, `Takeout-3`) straight into Immich without
+  decompressing everything upfront. Handles cross-ZIP JSON sidecars,
+  `.supplemental-metadata.json`, localized album metadata (`métadonnées.json`,
+  `metadaten.json`, …), French `Google\xa0Photos` non-breaking spaces, macOS
+  Unicode NFD accents, 46-character truncation, `(1)` numbered duplicates,
+  CRC32 deduplication, multilingual `-edited` suffixes and year folders,
+  Trash filtering, metadata restoration (`PUT`/`PATCH` Immich v1 & v2),
+  Live Photo pairing, optional album sharing (`--share-with`), multi-folder
+  selection in Web UI, and Dry-run preview.
+- **Local Folder / Apple Photos Export (`synmich folder` & Web UI tab).**
+  Import local directories (Apple Photos exports, external drives, SD cards)
+  with optional subfolder-to-album creation, Live Photo pairing, sharing,
+  SQLite resume, and Dry-run preview.
+- **Incremental Sync mode (`synmich sync` & Web UI button).** Re-scan
+  Synology albums and timelines while skipping already-migrated items in
+  SQLite to upload only newly added photos and albums.
+- **Synology ↔ Immich Audit (`synmich verify --audit` & Web UI tab).**
+  Compare Synology albums against Immich per user (matched, incomplete,
+  missing, empty, unresolved failures) with 1-click Repair via Sync.
+- **NAS adaptive auto-throttling & Synology metadata sync.** Automatically
+  paces workers on Synology `HTTP 429/502/503/504` bursts with shared
+  cooldown and gradual recovery; syncs Synology descriptions and favorites
+  to Immich.
 - **Unified SQLite checkpoint & "Retry failed only".** Replaced full-file JSON
   checkpoint rewrites with a WAL-mode SQLite database per config hash
   (`~/.config/synmich/checkpoints/<hash>.sqlite3`) with automatic one-time

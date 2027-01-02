@@ -61,6 +61,7 @@ def _default_migrate_args() -> argparse.Namespace:
         yes=False,
         verbose=False,
         retry_failed=False,
+        sync=False,
     )
 
 
@@ -163,6 +164,25 @@ def cmd_takeout(args) -> int:
             error(f"Immich connection failed: {e}")
             return 1
 
+    share_targets = []
+    for target_name in (getattr(args, "share_with", None) or []):
+        if target_name == target_user:
+            continue
+        tu = next(
+            (u for u in users if (u.get("name") or u.get("syno_username")) == target_name),
+            None,
+        )
+        if tu and tu.get("immich_api_key") and not args.dry_run:
+            tc = ImmichClient(immich_url, tu["immich_api_key"], max_retries=2)
+            try:
+                tme = tc.me()
+                if tme.get("id"):
+                    share_targets.append((target_name, tme["id"]))
+            except Exception as e:
+                warn(f"Could not resolve share target '{target_name}': {e}")
+            finally:
+                tc.close()
+
     stats = MigrationStats()
     stats.start_time = _time.time()
     control = MigrationControl()
@@ -182,6 +202,7 @@ def cmd_takeout(args) -> int:
             include_trash=args.include_trash,
             dry_run=args.dry_run,
             retry_failed_only=args.retry_failed,
+            share_with=share_targets,
         )
         try:
             summary = mig.run()
@@ -228,6 +249,147 @@ def cmd_takeout(args) -> int:
         ))
     console.print()
     return 0
+
+
+def cmd_folder(args) -> int:
+    """synmich folder — Import local folders / Apple Photos exports into Immich."""
+    import time as _time
+    from synmich.sources.folder import FolderMigrator
+
+    print_banner()
+    config = load_config()
+    if not config:
+        error("No config found. Run 'synmich init' or configure Immich in 'synmich web'.")
+        return 1
+    immich_url = (config.get("immich", {}).get("url") or "").strip()
+    if not immich_url:
+        error("immich.url is missing in config.")
+        return 1
+    users = config.get("users", [])
+    target_user = args.user or (
+        (users[0].get("name") or users[0].get("syno_username")) if len(users) == 1 else None
+    )
+    if not target_user:
+        error("Specify --user <name> when multiple users are configured.")
+        return 1
+    user_entry = next(
+        (u for u in users if (u.get("name") or u.get("syno_username")) == target_user),
+        None,
+    )
+    if not user_entry or not user_entry.get("immich_api_key"):
+        error(f"User '{target_user}' not found or missing immich_api_key.")
+        return 1
+    paths = [Path(p).expanduser() for p in args.paths]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing:
+        error(f"Path(s) not found: {', '.join(missing)}")
+        return 1
+
+    setup_logging(verbose=getattr(args, "verbose", False))
+    exec_cfg = config.get("execution", {})
+    workers = args.workers or int(exec_cfg.get("workers", 4))
+    immich = ImmichClient(
+        immich_url,
+        user_entry["immich_api_key"],
+        max_retries=int(exec_cfg.get("max_retries", 5)),
+        retry_backoff_s=int(exec_cfg.get("retry_backoff_seconds", 3)),
+    )
+    if not args.dry_run:
+        try:
+            me = immich.me()
+            success(f"Connected to Immich as {me.get('email') or target_user}")
+        except Exception as e:
+            error(f"Immich connection failed: {e}")
+            return 1
+
+    share_targets = []
+    for target_name in (getattr(args, "share_with", None) or []):
+        if target_name == target_user:
+            continue
+        tu = next(
+            (u for u in users if (u.get("name") or u.get("syno_username")) == target_name),
+            None,
+        )
+        if tu and tu.get("immich_api_key") and not args.dry_run:
+            tc = ImmichClient(immich_url, tu["immich_api_key"], max_retries=2)
+            try:
+                tme = tc.me()
+                if tme.get("id"):
+                    share_targets.append((target_name, tme["id"]))
+            except Exception as e:
+                warn(f"Could not resolve share target '{target_name}': {e}")
+            finally:
+                tc.close()
+
+    stats = MigrationStats()
+    stats.start_time = _time.time()
+    control = MigrationControl()
+    cp = Checkpoint(config=config)
+    interrupted = False
+    summary = None
+    try:
+        mig = FolderMigrator(
+            paths=paths,
+            user_name=target_user,
+            immich=immich,
+            checkpoint=cp,
+            stats=stats,
+            control=control,
+            workers=workers,
+            albums_from_subfolders=not args.no_subfolder_albums,
+            dry_run=args.dry_run,
+            retry_failed_only=args.retry_failed,
+            share_with=share_targets,
+        )
+        try:
+            summary = mig.run()
+        except KeyboardInterrupt:
+            control.stop()
+            interrupted = True
+            warn("Interrupted by user — progress saved in SQLite checkpoint.")
+    finally:
+        cp.close()
+
+    console.print()
+    if args.dry_run and summary is not None:
+        console.print(Panel(
+            f"[bold]Media items :[/] {summary.total_media}\n"
+            f"[bold]Videos      :[/] {summary.total_videos}\n"
+            f"[bold]Live Photos :[/] {summary.live_photos_paired}\n"
+            f"[bold]Albums      :[/] {len(summary.albums)}",
+            title="[bold cyan]🔎  LOCAL FOLDER DRY RUN[/]",
+            border_style="cyan",
+            padding=(1, 3),
+        ))
+    else:
+        title = (
+            "[bold yellow]⏸  FOLDER IMPORT INTERRUPTED[/]"
+            if interrupted
+            else (
+                "[bold green]✅  FOLDER IMPORT COMPLETE[/]"
+                if not stats.failed
+                else "[bold yellow]⚠  FOLDER IMPORT COMPLETE (with failures)[/]"
+            )
+        )
+        console.print(Panel(
+            f"[bold]Uploaded   :[/] [green]{stats.uploaded}[/]\n"
+            f"[bold]Duplicates :[/] {stats.duplicate}\n"
+            f"[bold]Skipped    :[/] {stats.skipped}\n"
+            f"[bold]Failed     :[/] " + (f"[red]{stats.failed}[/]" if stats.failed else "0") + "\n"
+            f"[bold]Albums     :[/] {stats.albums_done}",
+            title=title,
+            border_style="green" if not stats.failed and not interrupted else "yellow",
+            padding=(1, 3),
+        ))
+    console.print()
+    return 0
+
+
+def cmd_sync(args) -> int:
+    """synmich sync — Incremental Synology → Immich sync (only new items/albums)."""
+    args.sync = True
+    args.reset = False
+    return cmd_migrate(args)
 
 
 def cmd_config(args) -> int:
@@ -440,6 +602,7 @@ def cmd_migrate(args) -> int:
         control=control,
         dry_run=args.dry_run,
         retry_failed_only=getattr(args, "retry_failed", False),
+        sync_mode=getattr(args, "sync", False),
     )
 
     # If --no-tui or --dry-run: run without dashboard
@@ -657,12 +820,55 @@ def cmd_albums(args) -> int:
 
 
 def cmd_verify(args) -> int:
-    """synmich verify — Compare Syno vs Immich."""
+    """synmich verify — Compare Syno vs Immich (full album diff with --audit)."""
     print_banner()
     config = load_config()
     if not config:
         error("No config.")
         return 1
+
+    if getattr(args, "audit", False):
+        from synmich.core.audit import run_audit
+
+        sessions = _build_sessions(config)
+        if not sessions:
+            return 1
+        cp = Checkpoint(config=config)
+        try:
+            report = run_audit(sessions, checkpoint=cp)
+        finally:
+            cp.close()
+            for s in sessions:
+                s.syno.logout()
+                s.immich.close()
+
+        for u in report["users"]:
+            table = Table(
+                title=f"Audit — {u['user']} (Syno albums: {u['syno_albums']} | Immich albums: {u['immich_albums']})",
+                title_style=f"bold {COLOR_PRIMARY}",
+            )
+            table.add_column("Album", style="bold")
+            table.add_column("Status")
+            table.add_column("Synology", justify="right")
+            table.add_column("Immich", justify="right")
+            table.add_column("Missing", justify="right")
+            for a in u["albums"]:
+                st = (
+                    "[green]ok[/]"
+                    if a["status"] == "ok"
+                    else ("[red]missing[/]" if a["status"] == "missing" else "[yellow]incomplete[/]")
+                )
+                table.add_row(
+                    a["name"], st, str(a["syno_count"]), str(a["immich_count"]), str(a["delta"])
+                )
+            console.print(table)
+        t = report["totals"]
+        info(
+            f"Summary: {t['matched_albums']} ok, {t['mismatch_albums']} incomplete, "
+            f"{t['missing_albums']} missing, {t['empty_immich_albums']} empty in Immich, "
+            f"{t['unresolved_failures']} unresolved failure(s)."
+        )
+        return 0
 
     immich_url = config["immich"]["url"]
 
@@ -792,8 +998,39 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_tk.add_argument("--include-trash", action="store_true", help="Include Trash/Corbeille items")
     p_tk.add_argument("--dry-run", action="store_true", help="Scan & preview without uploading")
     p_tk.add_argument("--retry-failed", action="store_true", help="Retry only previously failed Takeout items")
+    p_tk.add_argument("--share-with", action="append", default=[], help="Share imported albums with another configured Immich user (repeatable)")
     p_tk.add_argument("-v", "--verbose", action="store_true")
     p_tk.set_defaults(func=cmd_takeout)
+
+    # folder (local folder / Apple Photos export)
+    p_fld = sub.add_parser(
+        "folder", help="Import local folders or Apple Photos exports into Immich"
+    )
+    p_fld.add_argument("paths", nargs="+", help="Path(s) to local media folder(s)")
+    p_fld.add_argument("--user", "-u", help="Target Immich user name from config")
+    p_fld.add_argument("--workers", type=int, help="Parallel upload workers")
+    p_fld.add_argument("--no-subfolder-albums", action="store_true", help="Do not create albums from subfolder names")
+    p_fld.add_argument("--share-with", action="append", default=[], help="Share imported albums with another configured Immich user (repeatable)")
+    p_fld.add_argument("--dry-run", action="store_true", help="Scan & preview without uploading")
+    p_fld.add_argument("--retry-failed", action="store_true", help="Retry only previously failed items")
+    p_fld.add_argument("-v", "--verbose", action="store_true")
+    p_fld.set_defaults(func=cmd_folder)
+
+    # sync (incremental Synology -> Immich)
+    p_sync = sub.add_parser(
+        "sync", help="Incremental Synology → Immich sync (only new photos & albums)"
+    )
+    p_sync.add_argument("--albums-only", action="store_true")
+    p_sync.add_argument("--timeline-only", action="store_true")
+    p_sync.add_argument("--sequential", action="store_true")
+    p_sync.add_argument("--workers", type=int)
+    p_sync.add_argument("--no-tui", action="store_true")
+    p_sync.add_argument("--dry-run", action="store_true")
+    p_sync.add_argument("--select", action="store_true")
+    p_sync.add_argument("--all-albums", action="store_true")
+    p_sync.add_argument("-y", "--yes", action="store_true")
+    p_sync.add_argument("-v", "--verbose", action="store_true")
+    p_sync.set_defaults(func=cmd_sync)
 
     # config
     p_cfg = sub.add_parser(
@@ -858,6 +1095,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Retry only unresolved failed items recorded in the checkpoint",
     )
     p_mig.add_argument(
+        "--sync",
+        action="store_true",
+        help="Incremental sync: scan all albums & timelines and upload only new items",
+    )
+    p_mig.add_argument(
         "-v", "--verbose", action="store_true"
     )
     p_mig.set_defaults(func=cmd_migrate)
@@ -876,7 +1118,12 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # verify
     p_ver = sub.add_parser(
-        "verify", help="Verify Immich state"
+        "verify", help="Verify Immich state (use --audit for Synology ↔ Immich album diff)"
+    )
+    p_ver.add_argument(
+        "--audit",
+        action="store_true",
+        help="Compare Synology albums against Immich per user and report missing/incomplete albums",
     )
     p_ver.set_defaults(func=cmd_verify)
 

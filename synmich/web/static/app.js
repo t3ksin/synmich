@@ -15,6 +15,11 @@ const state = {
   editingUserIndex: null,
   synoSelectedAlbums: new Set(),
   synoAlbumsCache: null,
+  backupSelectedAlbums: new Set(),
+  backupAlbumsCache: null,
+  backupPresets: [],
+  takeoutPaths: [],
+  folderPaths: [],
   takeoutEditedMode: "both",
   backupOwnerOnly: false,
   reportKind: "failures",
@@ -108,6 +113,7 @@ async function loadConfig() {
   $("#opt-timeline").checked = mig.include_timeline !== false;
   $("#opt-shared-space").checked = mig.include_shared_space !== false;
   $("#opt-external").checked = Boolean(mig.external_library_mode);
+  $("#opt-sync-metadata").checked = mig.sync_metadata !== false;
   $("#syno-albums-card").classList.toggle("hidden", (mig.albums_mode || "all") !== "select");
 
   const workers = cfg.execution?.workers || 4;
@@ -137,6 +143,7 @@ function pullConfigFromUI() {
   cfg.migration.include_timeline = $("#opt-timeline").checked;
   cfg.migration.include_shared_space = $("#opt-shared-space").checked;
   cfg.migration.external_library_mode = $("#opt-external").checked;
+  cfg.migration.sync_metadata = $("#opt-sync-metadata").checked;
   cfg.migration.selected_albums = Array.from(state.synoSelectedAlbums);
   cfg.execution.workers = Number($("#opt-workers").value) || 4;
   return cfg;
@@ -190,21 +197,81 @@ function renderUsers() {
 }
 
 function renderTakeoutUsers() {
-  const sel = $("#takeout-user");
-  const prev = sel.value;
-  sel.replaceChildren();
   const users = state.config?.users || [];
-  if (!users.length) {
-    sel.appendChild(el("option", { value: "", text: "Add a user in Settings first" }));
+  for (const selId of ["#takeout-user", "#folder-user"]) {
+    const sel = $(selId);
+    const prev = sel.value;
+    sel.replaceChildren();
+    if (!users.length) {
+      sel.appendChild(el("option", { value: "", text: "Add a user in Settings first" }));
+      continue;
+    }
+    users.forEach((u) => {
+      const name = u.name || u.syno_username || "user";
+      sel.appendChild(el("option", { value: name, text: name }));
+    });
+    if (prev && users.some((u) => (u.name || u.syno_username) === prev)) {
+      sel.value = prev;
+    }
+  }
+  renderShareCheckboxes("takeout");
+  renderShareCheckboxes("folder");
+}
+
+function renderShareCheckboxes(prefix) {
+  const host = $(`#${prefix}-share-users`);
+  const owner = $(`#${prefix}-user`).value;
+  host.replaceChildren();
+  const others = (state.config?.users || [])
+    .map((u) => u.name || u.syno_username || "")
+    .filter((n) => n && n !== owner);
+  if (!others.length) {
+    host.appendChild(el("span", { class: "hint", text: "Add another Immich user in Settings to enable sharing." }));
     return;
   }
-  users.forEach((u) => {
-    const name = u.name || u.syno_username || "user";
-    sel.appendChild(el("option", { value: name, text: name }));
-  });
-  if (prev && users.some((u) => (u.name || u.syno_username) === prev)) {
-    sel.value = prev;
+  for (const name of others) {
+    const cb = el("input", { type: "checkbox", value: name });
+    host.appendChild(el("label", { class: "check-row" }, [cb, el("span", { text: name })]));
   }
+}
+
+function getSelectedShareUsers(prefix) {
+  return Array.from(document.querySelectorAll(`#${prefix}-share-users input:checked`)).map((i) => i.value);
+}
+
+$("#takeout-user").addEventListener("change", () => renderShareCheckboxes("takeout"));
+$("#folder-user").addEventListener("change", () => renderShareCheckboxes("folder"));
+
+function renderPathChips(kind) {
+  const arr = kind === "takeout" ? state.takeoutPaths : state.folderPaths;
+  const host = $(`#${kind}-paths-list`);
+  host.replaceChildren();
+  arr.forEach((p, idx) => {
+    host.appendChild(
+      el("span", { class: "chip" }, [
+        p,
+        " ",
+        el("button", {
+          type: "button",
+          class: "btn btn-red btn-sm",
+          style: "padding:1px 5px;margin-left:4px;",
+          text: "×",
+          onclick: () => {
+            arr.splice(idx, 1);
+            renderPathChips(kind);
+          },
+        }),
+      ])
+    );
+  });
+}
+
+function collectSourcePaths(kind) {
+  const arr = kind === "takeout" ? state.takeoutPaths : state.folderPaths;
+  const typed = $(`#${kind}-path`).value.trim();
+  const all = [...arr];
+  if (typed && !all.includes(typed)) all.push(typed);
+  return all;
 }
 
 // ------------------------------------------------------------------ user modal
@@ -290,6 +357,8 @@ $$(".segmented .seg").forEach((btn) => {
       $("#shared-mode-desc").textContent = SHARED_DESCRIPTIONS[btn.dataset.value] || "";
     } else if (group === "takeout-edited-mode") {
       state.takeoutEditedMode = btn.dataset.value;
+    } else if (group === "backup-albums-mode") {
+      $("#backup-albums-card").classList.toggle("hidden", btn.dataset.value !== "select");
     } else if (group === "backup-owner-mode") {
       state.backupOwnerOnly = btn.dataset.value === "owner";
     } else if (group === "report-view") {
@@ -370,17 +439,17 @@ $("#btn-syno-uncheck-all").addEventListener("click", () => {
 
 // ------------------------------------------------------------------ Takeout
 $("#btn-takeout-scan").addEventListener("click", async () => {
-  const path = $("#takeout-path").value.trim();
-  if (!path) {
-    $("#takeout-scan-status").textContent = "Choose a Takeout folder or ZIP path first.";
+  const paths = collectSourcePaths("takeout");
+  if (!paths.length) {
+    $("#takeout-scan-status").textContent = "Add at least one Takeout folder or ZIP path first.";
     return;
   }
-  $("#takeout-scan-status").textContent = "Scanning archives…";
+  $("#takeout-scan-status").textContent = `Scanning ${paths.length} path(s)…`;
   try {
     const res = await api("/api/takeout/scan", {
       method: "POST",
       body: JSON.stringify({
-        paths: [path],
+        paths,
         edited_mode: state.takeoutEditedMode,
         include_trash: $("#takeout-include-trash").checked,
       }),
@@ -414,6 +483,94 @@ $("#btn-takeout-scan").addEventListener("click", async () => {
     $("#takeout-scan-status").textContent = e.message;
   }
 });
+
+// ------------------------------------------------------------------ Local Folder
+$("#btn-folder-scan").addEventListener("click", async () => {
+  const paths = collectSourcePaths("folder");
+  if (!paths.length) {
+    $("#folder-scan-status").textContent = "Add at least one local folder first.";
+    return;
+  }
+  $("#folder-scan-status").textContent = "Scanning folder(s)…";
+  try {
+    const res = await api("/api/folder/scan", {
+      method: "POST",
+      body: JSON.stringify({
+        paths,
+        albums_from_subfolders: $("#folder-subfolders-albums").checked,
+      }),
+    });
+    $("#folder-scan-status").textContent = `Ready (${fmtBytes(res.total_bytes)}).`;
+    const grid = $("#folder-preview-grid");
+    grid.replaceChildren();
+    for (const [val, lbl] of [
+      [res.total_media, "Media items"],
+      [res.total_videos, "Videos"],
+      [res.live_photos_paired, "Live Photos"],
+      [res.albums_count, "Subfolder albums"],
+    ]) {
+      grid.appendChild(el("div", { class: "kpi-card" }, [
+        el("strong", { text: String(val) }),
+        el("span", { text: lbl }),
+      ]));
+    }
+    const chips = $("#folder-albums-preview");
+    chips.replaceChildren();
+    for (const a of (res.albums || []).slice(0, 40)) {
+      chips.appendChild(el("span", { class: "chip", text: `${a.name} (${a.count})` }));
+    }
+    $("#folder-preview-card").classList.remove("hidden");
+  } catch (e) {
+    $("#folder-scan-status").textContent = e.message;
+  }
+});
+
+// ------------------------------------------------------------------ Audit
+$("#btn-run-audit").addEventListener("click", async () => {
+  await saveConfigToServer(true);
+  const box = $("#audit-box");
+  box.replaceChildren(el("p", { class: "muted", text: "Comparing Synology and Immich albums…" }));
+  try {
+    const report = await api("/api/audit");
+    const t = report.totals || {};
+    const sum = $("#audit-summary");
+    sum.replaceChildren();
+    for (const [val, lbl] of [
+      [t.matched_albums, "Matched albums"],
+      [t.mismatch_albums, "Incomplete"],
+      [t.missing_albums, "Missing in Immich"],
+      [t.empty_immich_albums, "Empty in Immich"],
+      [t.unresolved_failures, "Unresolved fails"],
+    ]) {
+      sum.appendChild(el("div", { class: "kpi-card" }, [
+        el("strong", { text: String(val || 0) }),
+        el("span", { text: lbl }),
+      ]));
+    }
+    sum.classList.remove("hidden");
+    const needsRepair = (t.mismatch_albums || 0) + (t.missing_albums || 0) + (t.unresolved_failures || 0) > 0;
+    $("#btn-audit-repair").classList.toggle("hidden", !needsRepair);
+
+    box.replaceChildren();
+    for (const u of report.users || []) {
+      box.appendChild(el("div", {
+        class: "album-group-title",
+        text: `${u.user} — Syno: ${u.syno_albums} albums · Immich: ${u.immich_albums} albums · Missing: ${u.missing_albums} · Incomplete: ${u.mismatch_albums}`,
+      }));
+      for (const a of u.albums || []) {
+        const cls = a.status === "ok" ? "c-green" : a.status === "missing" ? "c-red" : "c-amber";
+        box.appendChild(el("div", { class: "album-row" }, [
+          el("span", { text: a.name }),
+          el("span", { class: cls, text: `${a.status.toUpperCase()} (Syno ${a.syno_count} / Immich ${a.immich_count})` }),
+        ]));
+      }
+    }
+  } catch (e) {
+    box.replaceChildren(el("p", { class: "c-red", text: e.message }));
+  }
+});
+
+$("#btn-audit-repair").addEventListener("click", () => startSynologyJob({ syncMode: true }));
 
 // ------------------------------------------------------------------ Immich Albums
 let immichAlbumsCache = null;
@@ -481,6 +638,10 @@ async function refreshSummaryBadges() {
     const takeoutFails = await api("/api/state/failures?source=takeout&limit=1");
     $("#retry-takeout-count").textContent = String(takeoutFails.total || 0);
     $("#btn-retry-takeout").classList.toggle("hidden", !takeoutFails.total);
+
+    const folderFails = await api("/api/state/failures?source=folder&limit=1");
+    $("#retry-folder-count").textContent = String(folderFails.total || 0);
+    $("#btn-retry-folder").classList.toggle("hidden", !folderFails.total);
   } catch {
     // ignore before login
   }
@@ -554,39 +715,41 @@ $("#report-source").addEventListener("change", refreshReport);
 $("#report-search").addEventListener("input", refreshReport);
 
 // ------------------------------------------------------------------ Jobs & SSE
-async function startSynologyJob(retryFailedOnly) {
+async function startSynologyJob({ retryFailedOnly = false, syncMode = false } = {}) {
   await saveConfigToServer(true);
   try {
     await api("/api/jobs/synology-migrate", {
       method: "POST",
-      body: JSON.stringify({ retry_failed_only: retryFailedOnly }),
+      body: JSON.stringify({ retry_failed_only: retryFailedOnly, sync_mode: syncMode }),
     });
   } catch (e) {
     alert(e.message);
   }
 }
 
-$("#btn-start-syno").addEventListener("click", () => startSynologyJob(false));
-$("#btn-retry-syno").addEventListener("click", () => startSynologyJob(true));
+$("#btn-start-syno").addEventListener("click", () => startSynologyJob());
+$("#btn-sync-syno").addEventListener("click", () => startSynologyJob({ syncMode: true }));
+$("#btn-retry-syno").addEventListener("click", () => startSynologyJob({ retryFailedOnly: true }));
 
 async function startTakeoutJob(retryFailedOnly) {
   await saveConfigToServer(true);
-  const path = $("#takeout-path").value.trim();
+  const paths = collectSourcePaths("takeout");
   const userName = $("#takeout-user").value;
-  if (!path || !userName) {
-    alert("Choose a Takeout folder/ZIP and a target Immich user first.");
+  if (!paths.length || !userName) {
+    alert("Add at least one Takeout folder/ZIP and choose a target Immich user first.");
     return;
   }
   try {
     await api("/api/jobs/takeout-migrate", {
       method: "POST",
       body: JSON.stringify({
-        paths: [path],
+        paths,
         user_name: userName,
         workers: Number($("#takeout-workers").value) || 4,
         edited_mode: state.takeoutEditedMode,
         include_trash: $("#takeout-include-trash").checked,
         retry_failed_only: retryFailedOnly,
+        share_with: getSelectedShareUsers("takeout"),
       }),
     });
   } catch (e) {
@@ -597,6 +760,34 @@ async function startTakeoutJob(retryFailedOnly) {
 $("#btn-start-takeout").addEventListener("click", () => startTakeoutJob(false));
 $("#btn-retry-takeout").addEventListener("click", () => startTakeoutJob(true));
 
+async function startFolderJob(retryFailedOnly) {
+  await saveConfigToServer(true);
+  const paths = collectSourcePaths("folder");
+  const userName = $("#folder-user").value;
+  if (!paths.length || !userName) {
+    alert("Add at least one local folder and choose a target Immich user first.");
+    return;
+  }
+  try {
+    await api("/api/jobs/folder-migrate", {
+      method: "POST",
+      body: JSON.stringify({
+        paths,
+        user_name: userName,
+        workers: Number($("#folder-workers").value) || 4,
+        albums_from_subfolders: $("#folder-subfolders-albums").checked,
+        retry_failed_only: retryFailedOnly,
+        share_with: getSelectedShareUsers("folder"),
+      }),
+    });
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+$("#btn-start-folder").addEventListener("click", () => startFolderJob(false));
+$("#btn-retry-folder").addEventListener("click", () => startFolderJob(true));
+
 $("#btn-start-backup").addEventListener("click", async () => {
   await saveConfigToServer(true);
   const dest = $("#backup-dest").value.trim();
@@ -604,12 +795,14 @@ $("#btn-start-backup").addEventListener("click", async () => {
     alert("Choose a destination folder first.");
     return;
   }
+  const allMode = getSegmented("backup-albums-mode") !== "select";
   try {
     await api("/api/jobs/synology-backup", {
       method: "POST",
       body: JSON.stringify({
         dest,
-        all_mode: true,
+        all_mode: allMode,
+        selected: allMode ? [] : Array.from(state.backupSelectedAlbums),
         owner_only: state.backupOwnerOnly,
         include_timeline: $("#backup-timeline").checked,
       }),
@@ -617,6 +810,133 @@ $("#btn-start-backup").addEventListener("click", async () => {
   } catch (e) {
     alert(e.message);
   }
+});
+
+// ------------------------------------------------------------------ Backup albums & presets
+function renderBackupAlbums() {
+  const box = $("#backup-albums-box");
+  box.replaceChildren();
+  const data = state.backupAlbumsCache;
+  if (!data) return;
+  const q = $("#backup-album-search").value.trim().toLowerCase();
+  for (const [owner, albums] of Object.entries(data.groups || {})) {
+    const filtered = albums.filter((a) => !q || a.name.toLowerCase().includes(q));
+    if (!filtered.length) continue;
+    box.appendChild(el("div", { class: "album-group-title", text: `${owner} (${filtered.length})` }));
+    for (const a of filtered) {
+      const cb = el("input", { type: "checkbox" });
+      cb.checked = state.backupSelectedAlbums.has(a.key);
+      cb.addEventListener("change", () => {
+        if (cb.checked) state.backupSelectedAlbums.add(a.key);
+        else state.backupSelectedAlbums.delete(a.key);
+        $("#backup-sel-count").textContent = `${state.backupSelectedAlbums.size} selected`;
+      });
+      box.appendChild(
+        el("label", { class: "album-row" }, [
+          el("span", { class: "check-row" }, [cb, el("span", { text: a.name })]),
+          el("span", { class: "muted", text: `${a.item_count} items` }),
+        ])
+      );
+    }
+  }
+  $("#backup-sel-count").textContent = `${state.backupSelectedAlbums.size} selected`;
+}
+
+$("#btn-load-backup-albums").addEventListener("click", async () => {
+  await saveConfigToServer(true);
+  const box = $("#backup-albums-box");
+  box.replaceChildren(el("p", { class: "muted", text: "Loading Synology albums…" }));
+  try {
+    state.backupAlbumsCache = await api("/api/synology/albums?accounts_key=backup_accounts");
+    renderBackupAlbums();
+  } catch (e) {
+    box.replaceChildren(el("p", { class: "c-red", text: e.message }));
+  }
+});
+$("#backup-album-search").addEventListener("input", renderBackupAlbums);
+$("#btn-backup-check-all").addEventListener("click", () => {
+  if (!state.backupAlbumsCache) return;
+  Object.values(state.backupAlbumsCache.groups || {}).flat().forEach((a) => state.backupSelectedAlbums.add(a.key));
+  renderBackupAlbums();
+});
+$("#btn-backup-uncheck-all").addEventListener("click", () => {
+  state.backupSelectedAlbums.clear();
+  renderBackupAlbums();
+});
+
+async function loadBackupPresets() {
+  const data = await api("/api/backup/presets");
+  state.backupPresets = data.presets || [];
+  const sel = $("#backup-preset-select");
+  sel.replaceChildren(el("option", { value: "", text: "-- Select a saved preset --" }));
+  for (const p of state.backupPresets) {
+    const cnt = p.all_mode ? "all albums" : `${(p.selected_albums || []).length} album(s)`;
+    sel.appendChild(el("option", { value: p.name, text: `${p.name} (${cnt})` }));
+  }
+}
+
+$("#backup-preset-select").addEventListener("change", (e) => {
+  const p = state.backupPresets.find((x) => x.name === e.target.value);
+  if (!p) return;
+  $("#backup-dest").value = p.dest || "";
+  setSegmented("backup-albums-mode", p.all_mode ? "all" : "select");
+  $("#backup-albums-card").classList.toggle("hidden", Boolean(p.all_mode));
+  setSegmented("backup-owner-mode", p.owner_only ? "owner" : "all");
+  state.backupOwnerOnly = Boolean(p.owner_only);
+  $("#backup-timeline").checked = Boolean(p.include_timeline);
+  state.backupSelectedAlbums = new Set(p.selected_albums || []);
+  $("#backup-sel-count").textContent = `${state.backupSelectedAlbums.size} selected`;
+  if (state.backupAlbumsCache) renderBackupAlbums();
+});
+
+$("#btn-save-preset").addEventListener("click", async () => {
+  const name = window.prompt("Preset name (e.g. Family albums):");
+  if (!name || !name.trim()) return;
+  const allMode = getSegmented("backup-albums-mode") !== "select";
+  await api("/api/backup/presets", {
+    method: "POST",
+    body: JSON.stringify({
+      name: name.trim(),
+      dest: $("#backup-dest").value.trim(),
+      all_mode: allMode,
+      selected_albums: Array.from(state.backupSelectedAlbums),
+      owner_only: state.backupOwnerOnly,
+      include_timeline: $("#backup-timeline").checked,
+    }),
+  });
+  await loadBackupPresets();
+  $("#backup-preset-select").value = name.trim();
+});
+
+$("#btn-delete-preset").addEventListener("click", async () => {
+  const name = $("#backup-preset-select").value;
+  if (!name) return;
+  if (!window.confirm(`Delete backup preset "${name}"?`)) return;
+  await api(`/api/backup/presets/${encodeURIComponent(name)}`, { method: "DELETE" });
+  await loadBackupPresets();
+});
+
+// ------------------------------------------------------------------ Schedule
+async function loadSchedule() {
+  const s = await api("/api/schedule");
+  $("#sched-enabled").checked = Boolean(s.enabled);
+  $("#sched-hours").value = String(s.interval_hours || 24);
+  $("#schedule-status").textContent = s.enabled && s.next_run_at
+    ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}`
+    : "Disabled";
+}
+
+$("#btn-save-schedule").addEventListener("click", async () => {
+  const s = await api("/api/schedule", {
+    method: "PUT",
+    body: JSON.stringify({
+      enabled: $("#sched-enabled").checked,
+      interval_hours: Number($("#sched-hours").value) || 24,
+    }),
+  });
+  $("#schedule-status").textContent = s.enabled && s.next_run_at
+    ? `Active — next sync at ${new Date(s.next_run_at * 1000).toLocaleTimeString()}`
+    : "Disabled";
 });
 
 $("#btn-pause").addEventListener("click", async () => {
@@ -760,7 +1080,18 @@ $("#btn-browse-choose").addEventListener("click", () => {
 });
 
 $("#btn-browse-takeout").addEventListener("click", () => {
-  openBrowse($("#takeout-path").value.trim(), "takeout", (p) => { $("#takeout-path").value = p; });
+  openBrowse($("#takeout-path").value.trim(), "takeout", (p) => {
+    if (!state.takeoutPaths.includes(p)) state.takeoutPaths.push(p);
+    $("#takeout-path").value = "";
+    renderPathChips("takeout");
+  });
+});
+$("#btn-browse-folder").addEventListener("click", () => {
+  openBrowse($("#folder-path").value.trim(), "folder", (p) => {
+    if (!state.folderPaths.includes(p)) state.folderPaths.push(p);
+    $("#folder-path").value = "";
+    renderPathChips("folder");
+  });
 });
 $("#btn-browse-backup").addEventListener("click", () => {
   openBrowse($("#backup-dest").value.trim(), "backup", (p, free) => {
@@ -863,6 +1194,7 @@ $$("[data-close]").forEach((btn) => {
 // Range sliders & buttons
 $("#opt-workers").addEventListener("input", (e) => { $("#opt-workers-val").textContent = e.target.value; });
 $("#takeout-workers").addEventListener("input", (e) => { $("#takeout-workers-val").textContent = e.target.value; });
+$("#folder-workers").addEventListener("input", (e) => { $("#folder-workers-val").textContent = e.target.value; });
 $("#btn-add-user").addEventListener("click", () => openUserModal(null));
 $("#btn-save-settings").addEventListener("click", () => saveConfigToServer(false));
 
@@ -905,6 +1237,8 @@ async function boot() {
   }
   $("#auth-gate").classList.add("hidden");
   await loadConfig();
+  await loadSchedule();
+  await loadBackupPresets();
   await refreshSummaryBadges();
   connectSSE();
 }

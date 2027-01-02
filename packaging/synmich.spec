@@ -13,7 +13,15 @@ hidden_imports = (
     + collect_submodules("fastapi")
     + collect_submodules("starlette")
     + collect_submodules("pydantic")
-    + ["anyio._backends._asyncio", "synmich.web.server", "synmich.sources.takeout"]
+    + collect_submodules("textual")
+    + [
+        "anyio._backends._asyncio",
+        "synmich.web.server",
+        "synmich.sources.takeout",
+        "synmich.sources.folder",
+        "synmich.core.audit",
+        "synmich.core.throttle",
+    ]
 )
 
 datas = [

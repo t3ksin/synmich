@@ -47,10 +47,29 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
-            ./dist/Synmich.app/Contents/MacOS/synmich --version
+            BIN=./dist/Synmich.app/Contents/MacOS/synmich
           else
-            ./dist/synmich/synmich --version
+            BIN=./dist/synmich/synmich
           fi
+          "$BIN" --version
+          python -c "
+          import subprocess, time, urllib.request, json
+          p = subprocess.Popen(['$BIN', 'web', '--host', '127.0.0.1', '--port', '18765', '--no-browser'])
+          try:
+              for _ in range(40):
+                  try:
+                      with urllib.request.urlopen('http://127.0.0.1:18765/api/health', timeout=1) as r:
+                          d = json.loads(r.read())
+                          assert d['status'] == 'ok'
+                          break
+                  except Exception:
+                      time.sleep(0.25)
+              else:
+                  raise RuntimeError('Web UI failed to start')
+          finally:
+              p.terminate()
+              p.wait(timeout=5)
+          "
 
       - name: Smoke test compiled binary (Windows)
         if: runner.os == 'Windows'

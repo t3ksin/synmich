@@ -21,6 +21,7 @@ from synmich.core.migrator import (
     UserSession,
 )
 from synmich.core.synology import SynologyClient
+from synmich.sources.folder import FolderMigrator
 from synmich.sources.takeout import TakeoutMigrator
 from synmich.web.otp_bridge import OTPBridge
 
@@ -204,6 +205,7 @@ class JobManager:
         *,
         retry_failed_only: bool = False,
         dry_run: bool = False,
+        sync_mode: bool = False,
     ) -> JobRecord:
         cfg_copy = copy.deepcopy(cfg)
 
@@ -211,7 +213,10 @@ class JobManager:
             cp: Optional[Checkpoint] = None
             try:
                 job.stats.current_step = "connecting"
-                job.stats.log_message("Connecting to Synology and Immich...")
+                job.stats.log_message(
+                    "Connecting to Synology and Immich"
+                    + (" (incremental sync)..." if sync_mode else "...")
+                )
                 sessions = build_sessions_for_web(cfg_copy, self.otp_bridge, with_immich=True)
                 cp = Checkpoint(config=cfg_copy)
                 migrator = Migrator(
@@ -222,6 +227,7 @@ class JobManager:
                     control=job.control,
                     dry_run=dry_run,
                     retry_failed_only=retry_failed_only,
+                    sync_mode=sync_mode,
                 )
                 migrator.run()
                 job.status = "completed" if job.control.check() else "stopped"
@@ -237,6 +243,29 @@ class JobManager:
 
         return self._register_and_start("synology_migrate", _worker)
 
+    @staticmethod
+    def _resolve_share_targets(
+        cfg: Dict[str, Any], immich_url: str, owner_name: str, share_with_users: Sequence[str]
+    ) -> List[tuple]:
+        out = []
+        wanted = {u for u in share_with_users if u and u != owner_name}
+        if not wanted:
+            return out
+        for u in cfg.get("users", []) or []:
+            uname = u.get("name") or u.get("syno_username") or ""
+            if uname not in wanted or not u.get("immich_api_key"):
+                continue
+            c = ImmichClient(immich_url, u["immich_api_key"], max_retries=2)
+            try:
+                me = c.me()
+                if me.get("id"):
+                    out.append((uname, me["id"]))
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                c.close()
+        return out
+
     def start_takeout_migrate(
         self,
         cfg: Dict[str, Any],
@@ -248,6 +277,7 @@ class JobManager:
         include_trash: bool = False,
         dry_run: bool = False,
         retry_failed_only: bool = False,
+        share_with_users: Optional[Sequence[str]] = None,
     ) -> JobRecord:
         cfg_copy = copy.deepcopy(cfg)
         path_objs = [Path(p).expanduser() for p in paths if p]
@@ -275,6 +305,9 @@ class JobManager:
                     retry_backoff_s=int(exec_cfg.get("retry_backoff_seconds", 3)),
                 )
                 immich.me()
+                share_targets = self._resolve_share_targets(
+                    cfg_copy, immich_url, user_name, share_with_users or []
+                )
                 cp = Checkpoint(config=cfg_copy)
                 mig = TakeoutMigrator(
                     paths=path_objs,
@@ -288,6 +321,7 @@ class JobManager:
                     include_trash=include_trash,
                     dry_run=dry_run,
                     retry_failed_only=retry_failed_only,
+                    share_with=share_targets,
                 )
                 mig.run()
                 job.status = "completed" if job.control.check() else "stopped"
@@ -302,6 +336,75 @@ class JobManager:
                     cp.close()
 
         return self._register_and_start("takeout_migrate", _worker)
+
+    def start_folder_migrate(
+        self,
+        cfg: Dict[str, Any],
+        paths: Sequence[str],
+        user_name: str,
+        *,
+        workers: int = 4,
+        albums_from_subfolders: bool = True,
+        dry_run: bool = False,
+        retry_failed_only: bool = False,
+        share_with_users: Optional[Sequence[str]] = None,
+    ) -> JobRecord:
+        cfg_copy = copy.deepcopy(cfg)
+        path_objs = [Path(p).expanduser() for p in paths if p]
+
+        def _worker(job: JobRecord) -> None:
+            cp: Optional[Checkpoint] = None
+            try:
+                immich_url = (cfg_copy.get("immich", {}).get("url") or "").strip()
+                if not immich_url:
+                    raise ValueError("Immich URL is not configured")
+                user_entry = next(
+                    (
+                        u for u in cfg_copy.get("users", [])
+                        if (u.get("name") or u.get("syno_username")) == user_name
+                    ),
+                    None,
+                )
+                if not user_entry or not user_entry.get("immich_api_key"):
+                    raise ValueError(f"User '{user_name}' not found or missing Immich API key")
+                exec_cfg = cfg_copy.get("execution", {}) or {}
+                immich = ImmichClient(
+                    immich_url,
+                    user_entry["immich_api_key"],
+                    max_retries=int(exec_cfg.get("max_retries", 5)),
+                    retry_backoff_s=int(exec_cfg.get("retry_backoff_seconds", 3)),
+                )
+                immich.me()
+                share_targets = self._resolve_share_targets(
+                    cfg_copy, immich_url, user_name, share_with_users or []
+                )
+                cp = Checkpoint(config=cfg_copy)
+                mig = FolderMigrator(
+                    paths=path_objs,
+                    user_name=user_name,
+                    immich=immich,
+                    checkpoint=cp,
+                    stats=job.stats,
+                    control=job.control,
+                    workers=workers,
+                    albums_from_subfolders=albums_from_subfolders,
+                    dry_run=dry_run,
+                    retry_failed_only=retry_failed_only,
+                    share_with=share_targets,
+                )
+                mig.run()
+                job.status = "completed" if job.control.check() else "stopped"
+            except Exception as e:  # noqa: BLE001
+                log.exception("Folder migration failed in Web UI")
+                job.error = str(e)
+                job.stats.log_message(f"Folder import error: {e}")
+                job.status = "failed"
+            finally:
+                job.finished_at = time.time()
+                if cp is not None:
+                    cp.close()
+
+        return self._register_and_start("folder_migrate", _worker)
 
     def start_synology_backup(
         self,
@@ -352,3 +455,62 @@ class JobManager:
                 job.finished_at = time.time()
 
         return self._register_and_start("synology_backup", _worker)
+
+
+class SyncScheduler:
+    """Lightweight periodic incremental-sync scheduler for Docker & Web UI."""
+
+    def __init__(self, jobs: JobManager, config_loader):
+        self.jobs = jobs
+        self.config_loader = config_loader
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self.enabled: bool = False
+        self.interval_hours: float = 24.0
+        self.last_run_at: Optional[float] = None
+        self.next_run_at: Optional[float] = None
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def configure(self, enabled: bool, interval_hours: float) -> Dict[str, Any]:
+        hours = max(0.5, min(720.0, float(interval_hours or 24.0)))
+        with self._lock:
+            self.enabled = bool(enabled)
+            self.interval_hours = hours
+            self.next_run_at = (time.time() + hours * 3600.0) if self.enabled else None
+            return self.status()
+
+    def status(self) -> Dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "interval_hours": self.interval_hours,
+                "last_run_at": self.last_run_at,
+                "next_run_at": self.next_run_at,
+            }
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _loop(self) -> None:
+        while not self._stop_event.wait(timeout=30.0):
+            now = time.time()
+            with self._lock:
+                due = self.enabled and self.next_run_at is not None and now >= self.next_run_at
+                interval = self.interval_hours
+            if not due:
+                continue
+            if self.jobs.is_running():
+                with self._lock:
+                    self.next_run_at = now + 300.0
+                continue
+            try:
+                cfg = self.config_loader()
+                self.jobs.start_synology_migrate(cfg, sync_mode=True)
+                with self._lock:
+                    self.last_run_at = now
+                    self.next_run_at = now + interval * 3600.0
+            except Exception as e:  # noqa: BLE001
+                log.warning("Scheduled sync skipped: %s", e)
+                with self._lock:
+                    self.next_run_at = now + 600.0

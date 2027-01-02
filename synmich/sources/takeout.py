@@ -38,6 +38,8 @@ class TakeoutMigrator:
         include_trash: bool = False,
         dry_run: bool = False,
         retry_failed_only: bool = False,
+        share_with: Optional[List[Tuple[str, str]]] = None,
+        share_role: str = "editor",
     ):
         self.paths = [Path(p) for p in paths]
         self.user_name = user_name
@@ -50,6 +52,8 @@ class TakeoutMigrator:
         self.include_trash = include_trash
         self.dry_run = dry_run
         self.retry_failed_only = retry_failed_only
+        self.share_with = list(share_with or [])
+        self.share_role = share_role or "editor"
 
     def _log(self, msg: str) -> None:
         log.info(msg)
@@ -286,6 +290,11 @@ class TakeoutMigrator:
                                 alb_id, asset_ids[i : i + 500]
                             )
                             added_total += ok
+                        for target_name, target_uid in self.share_with:
+                            if target_uid and self.immich.share_album(
+                                alb_id, target_uid, role=self.share_role
+                            ):
+                                self._log(f"   🤝 Shared '{alb_name}' with {target_name}")
                         self.stats.albums_done += 1
                         self._log(f"📂 Album '{alb_name}': {added_total} asset(s) added")
                     except Exception as e:  # noqa: BLE001

@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from synmich.core.http_pool import SessionPool
+from synmich.core.throttle import AdaptiveThrottle
 from synmich.core.synology_auth import (
     login_with_2fa,
     cli_otp_prompt,
@@ -225,6 +226,8 @@ class SynologyClient:
         # Max supported API versions, queried once per API via SYNO.API.Info.
         self._api_versions: Dict[str, int] = {}
         self._download_pool = SessionPool()
+        self._throttle = AdaptiveThrottle(enabled=retry_backoff_s > 0)
+        self._supports_desc_additional: bool = True
 
     def close_downloads(self) -> None:
         self._download_pool.close()
@@ -498,19 +501,37 @@ class SynologyClient:
         offset = 0
         version = str(self._best_version("SYNO.Foto.Browse.Item", 7))
         while True:
+            additional = (
+                ["thumbnail", "description"]
+                if self._supports_desc_additional
+                else ["thumbnail"]
+            )
             extra: Dict[str, Any] = {
                 "offset": offset,
                 "limit": limit,
-                "additional": json.dumps(["thumbnail"]),
+                "additional": json.dumps(additional),
             }
             if album_id is not None:
                 extra["album_id"] = album_id
-            data = self._api_json(
-                "SYNO.Foto.Browse.Item",
-                "list",
-                version,
-                extra,
-            )
+            try:
+                data = self._api_json(
+                    "SYNO.Foto.Browse.Item",
+                    "list",
+                    version,
+                    extra,
+                )
+            except SynologyError:
+                if self._supports_desc_additional and offset == 0:
+                    self._supports_desc_additional = False
+                    extra["additional"] = json.dumps(["thumbnail"])
+                    data = self._api_json(
+                        "SYNO.Foto.Browse.Item",
+                        "list",
+                        version,
+                        extra,
+                    )
+                else:
+                    raise
             chunk = data.get("list") or []
             if not chunk:
                 break
@@ -665,6 +686,8 @@ class SynologyClient:
 
         last_error = None
         for attempt in range(1, self.max_retries + 1):
+            if attempt == 1:
+                self._throttle.before_request()
             sess = self._download_pool.acquire()
             sess.cookies.clear()
             if cookie_dict:
@@ -698,6 +721,8 @@ class SynologyClient:
                 last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
+                if status in (429, 502, 503, 504):
+                    self._throttle.on_overload(status)
                 if attempt < self.max_retries:
                     time.sleep(
                         self._retry_delay(
@@ -767,6 +792,7 @@ class SynologyClient:
                 )
                 return None
 
+            self._throttle.on_success()
             return filepath
 
         log.warning(
@@ -860,6 +886,8 @@ class SynologyClient:
             params.update(version="2", album_id=item["_synmich_album_id"])
         last_error = None
         for attempt in range(1, self.max_retries + 1):
+            if attempt == 1:
+                self._throttle.before_request()
             sess = self._download_pool.acquire()
             sess.cookies.clear()
             if cookie_dict:
@@ -897,6 +925,8 @@ class SynologyClient:
                 last_error = f"http_{status}"
                 r.close()
                 self._download_pool.release(sess)
+                if status in (429, 502, 503, 504):
+                    self._throttle.on_overload(status)
                 if attempt < self.max_retries:
                     time.sleep(
                         self._retry_delay(
@@ -936,6 +966,7 @@ class SynologyClient:
                     time.sleep(self.retry_backoff_s * attempt)
                     continue
                 return None
+            self._throttle.on_success()
             return data
 
         log.warning(

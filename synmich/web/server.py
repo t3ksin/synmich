@@ -32,14 +32,16 @@ from synmich.config import (
     save_config,
     validate_config,
 )
+from synmich.core.audit import run_audit
 from synmich.core.checkpoint import Checkpoint
 from synmich.core.device_tokens import _tokens_path
 from synmich.core.immich import ImmichClient
+from synmich.core.migrator import album_key
 from synmich.core.synology import SynologyClient
 from synmich.logging_setup import setup_logging
+from synmich.sources.folder import scan_folder
 from synmich.sources.takeout_matcher import scan_takeout
-from synmich.ui.album_selector import _build_records
-from synmich.web.jobs import JobManager, build_sessions_for_web
+from synmich.web.jobs import JobManager, SyncScheduler, build_sessions_for_web
 from synmich.web.otp_bridge import OTPBridge
 
 log = logging.getLogger("synmich")
@@ -136,6 +138,7 @@ class UserTestRequest(BaseModel):
 class SynologyMigrateRequest(BaseModel):
     retry_failed_only: bool = False
     dry_run: bool = False
+    sync_mode: bool = False
 
 
 class TakeoutScanRequest(BaseModel):
@@ -152,6 +155,22 @@ class TakeoutMigrateRequest(BaseModel):
     include_trash: bool = False
     dry_run: bool = False
     retry_failed_only: bool = False
+    share_with: List[str] = []
+
+
+class FolderScanRequest(BaseModel):
+    paths: List[str]
+    albums_from_subfolders: bool = True
+
+
+class FolderMigrateRequest(BaseModel):
+    paths: List[str]
+    user_name: str
+    workers: int = 4
+    albums_from_subfolders: bool = True
+    dry_run: bool = False
+    retry_failed_only: bool = False
+    share_with: List[str] = []
 
 
 class BackupStartRequest(BaseModel):
@@ -169,6 +188,20 @@ class RenameAlbumRequest(BaseModel):
 
 class ResetRequest(BaseModel):
     scope: str  # "progress" | "tokens" | "config" | "everything"
+
+
+class ScheduleRequest(BaseModel):
+    enabled: bool = False
+    interval_hours: float = 24.0
+
+
+class BackupPresetRequest(BaseModel):
+    name: str
+    dest: str = ""
+    all_mode: bool = True
+    selected_albums: List[str] = []
+    owner_only: bool = False
+    include_timeline: bool = True
 
 
 # ------------------------------------------------------------------ app factory
@@ -197,8 +230,20 @@ def create_app(
 
     otp_bridge = OTPBridge()
     jobs = JobManager(otp_bridge)
+    scheduler = SyncScheduler(jobs, _load_or_default_config)
+    initial_cfg = _load_or_default_config()
+    sched_cfg = initial_cfg.get("schedule") or {}
+    env_hours = os.environ.get("SYNMICH_SYNC_INTERVAL_HOURS", "").strip()
+    if env_hours:
+        try:
+            scheduler.configure(True, float(env_hours))
+        except ValueError:
+            pass
+    elif sched_cfg.get("enabled"):
+        scheduler.configure(True, float(sched_cfg.get("interval_hours", 24)))
     app.state.otp_bridge = otp_bridge
     app.state.jobs = jobs
+    app.state.scheduler = scheduler
     app.state.auth_enabled = auth_enabled
     app.state.auth_secret = auth_secret
 
@@ -418,20 +463,45 @@ def create_app(
             key = accounts_key if cfg.get(accounts_key) else "users"
             sessions = build_sessions_for_web(cfg, otp_bridge, with_immich=False, accounts_key=key)
             try:
-                records = _build_records(sessions)
+                sessions_by_uid = {s.syno_user_id: s for s in sessions}
+                seen = set()
                 grouped: Dict[str, List[Dict[str, Any]]] = {}
-                for alb_key, rec in records.items():
-                    owner = rec.get("owner") or "unknown"
-                    grouped.setdefault(owner, []).append({
-                        "key": alb_key,
-                        "name": rec.get("name", ""),
-                        "item_count": rec.get("item_count", 0),
-                        "shared": bool(rec.get("shared")),
-                        "shared_with": rec.get("shared_with", []),
-                    })
+                total = 0
+                for s in sessions:
+                    try:
+                        albums = s.syno.list_albums()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    for a in albums:
+                        key = album_key(s.name, a)
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        sharing = a.get("additional", {}).get("sharing_info", {}) or {}
+                        oid = sharing.get("owner", {}).get("id")
+                        owner_syno_id = oid if (oid is not None and oid > 0) else a.get("owner_user_id")
+                        owner_sess = sessions_by_uid.get(owner_syno_id)
+                        owner = (
+                            (owner_sess.name if owner_sess else None)
+                            or sharing.get("owner", {}).get("name")
+                            or s.name
+                        )
+                        is_shared = bool(a.get("shared")) or bool(sharing.get("permission"))
+                        shared_with = [
+                            (p.get("name") or f"uid:{p.get('db_id')}")
+                            for p in (sharing.get("permission") or [])
+                        ]
+                        grouped.setdefault(owner, []).append({
+                            "key": key,
+                            "name": a.get("name", ""),
+                            "item_count": int(a.get("item_count", 0) or 0),
+                            "shared": is_shared,
+                            "shared_with": shared_with,
+                        })
+                        total += 1
                 for owner in grouped:
                     grouped[owner].sort(key=lambda a: a["name"].lower())
-                return {"groups": grouped, "total": len(records)}
+                return {"groups": grouped, "total": total}
             finally:
                 for s in sessions:
                     s.syno.logout()
@@ -460,6 +530,43 @@ def create_app(
             return summary.to_dict()
 
         return await asyncio.to_thread(_do)
+
+    # ------------------------------------------------------------------ folder
+    @app.post("/api/folder/scan")
+    async def api_folder_scan(body: FolderScanRequest):
+        paths = [Path(p).expanduser() for p in body.paths if p.strip()]
+        if not paths:
+            raise HTTPException(status_code=400, detail="Provide at least one folder path.")
+        missing = [str(p) for p in paths if not p.exists()]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"Path not found: {', '.join(missing)}")
+
+        def _do():
+            return scan_folder(
+                paths, albums_from_subfolders=body.albums_from_subfolders
+            ).to_dict()
+
+        return await asyncio.to_thread(_do)
+
+    # ------------------------------------------------------------------- audit
+    @app.get("/api/audit")
+    async def api_audit():
+        def _do():
+            cfg = _load_or_default_config()
+            sessions = build_sessions_for_web(cfg, otp_bridge, with_immich=True)
+            cp = Checkpoint(config=cfg)
+            try:
+                return run_audit(sessions, checkpoint=cp)
+            finally:
+                cp.close()
+                for s in sessions:
+                    s.syno.logout()
+                    s.immich.close()
+
+        try:
+            return await asyncio.to_thread(_do)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(e))
 
     # ------------------------------------------------------------------ immich
     @app.get("/api/immich/albums")
@@ -747,6 +854,62 @@ def create_app(
             "zips": zips[:200],
         }
 
+    # ------------------------------------------------------- schedule & presets
+    @app.get("/api/schedule")
+    def api_get_schedule():
+        return scheduler.status()
+
+    @app.put("/api/schedule")
+    def api_put_schedule(body: ScheduleRequest):
+        cfg = _load_or_default_config()
+        status = scheduler.configure(body.enabled, body.interval_hours)
+        cfg["schedule"] = {
+            "enabled": status["enabled"],
+            "interval_hours": status["interval_hours"],
+        }
+        save_config(cfg)
+        return status
+
+    @app.get("/api/backup/presets")
+    def api_list_backup_presets():
+        cfg = _load_or_default_config()
+        return {"presets": cfg.get("backup_presets") or []}
+
+    @app.post("/api/backup/presets")
+    def api_save_backup_preset(body: BackupPresetRequest):
+        name = body.name.strip()
+        if not name:
+            raise HTTPException(status_code=400, detail="Preset name is required.")
+        cfg = _load_or_default_config()
+        presets = [
+            p for p in (cfg.get("backup_presets") or [])
+            if (p.get("name") or "").lower() != name.lower()
+        ]
+        preset = {
+            "name": name,
+            "dest": body.dest.strip(),
+            "all_mode": bool(body.all_mode),
+            "selected_albums": list(body.selected_albums),
+            "owner_only": bool(body.owner_only),
+            "include_timeline": bool(body.include_timeline),
+        }
+        presets.append(preset)
+        presets.sort(key=lambda p: p["name"].lower())
+        cfg["backup_presets"] = presets
+        save_config(cfg)
+        return {"ok": True, "preset": preset, "presets": presets}
+
+    @app.delete("/api/backup/presets/{name}")
+    def api_delete_backup_preset(name: str):
+        cfg = _load_or_default_config()
+        presets = [
+            p for p in (cfg.get("backup_presets") or [])
+            if (p.get("name") or "").lower() != name.strip().lower()
+        ]
+        cfg["backup_presets"] = presets
+        save_config(cfg)
+        return {"ok": True, "presets": presets}
+
     # -------------------------------------------------------------------- jobs
     @app.post("/api/jobs/synology-migrate")
     def api_start_synology_migrate(body: SynologyMigrateRequest):
@@ -756,6 +919,7 @@ def create_app(
                 cfg,
                 retry_failed_only=body.retry_failed_only,
                 dry_run=body.dry_run,
+                sync_mode=body.sync_mode,
             )
             return {"ok": True, "job_id": job.job_id}
         except RuntimeError as e:
@@ -774,6 +938,25 @@ def create_app(
                 include_trash=body.include_trash,
                 dry_run=body.dry_run,
                 retry_failed_only=body.retry_failed_only,
+                share_with_users=body.share_with,
+            )
+            return {"ok": True, "job_id": job.job_id}
+        except RuntimeError as e:
+            raise HTTPException(status_code=409, detail=str(e))
+
+    @app.post("/api/jobs/folder-migrate")
+    def api_start_folder_migrate(body: FolderMigrateRequest):
+        cfg = _load_or_default_config()
+        try:
+            job = jobs.start_folder_migrate(
+                cfg,
+                paths=body.paths,
+                user_name=body.user_name,
+                workers=body.workers,
+                albums_from_subfolders=body.albums_from_subfolders,
+                dry_run=body.dry_run,
+                retry_failed_only=body.retry_failed_only,
+                share_with_users=body.share_with,
             )
             return {"ok": True, "job_id": job.job_id}
         except RuntimeError as e:

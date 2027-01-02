@@ -352,6 +352,7 @@ class Migrator:
         control: MigrationControl,
         dry_run: bool = False,
         retry_failed_only: bool = False,
+        sync_mode: bool = False,
     ):
         self.config = config
         self.sessions = sessions
@@ -360,6 +361,7 @@ class Migrator:
         self.control = control
         self.dry_run = dry_run
         self.retry_failed_only = retry_failed_only
+        self.sync_mode = sync_mode
 
         self.sessions_by_name: Dict[str, UserSession] = {
             s.name: s for s in sessions
@@ -404,6 +406,7 @@ class Migrator:
         self.include_shared_space = bool(
             mig.get("include_shared_space", True)
         )
+        self.sync_metadata = bool(mig.get("sync_metadata", True))
 
         # Parallel mode
         exec_cfg = config.get("execution", {})
@@ -873,14 +876,34 @@ class Migrator:
             if original_filename.startswith(f"{syno_id}_"):
                 original_filename = original_filename[len(syno_id) + 1:]
 
+        additional = item.get("additional") or {}
+        syno_desc = (additional.get("description") or "").strip() if self.sync_metadata else ""
+        raw_rating = additional.get("rating", item.get("rating", 0))
+        syno_fav = bool(
+            self.sync_metadata
+            and (
+                item.get("favorite")
+                or additional.get("favorite")
+                or (isinstance(raw_rating, (int, float)) and raw_rating >= 4)
+            )
+        )
+
         asset_id, was_dup, err = self._upload_asset(
             uploader, filepath,
             device_id=f"synology-{uploader.name}",
             device_asset_id=device_asset_id(uploader.name, syno_id),
             file_created_at=created_at,
+            is_favorite=syno_fav,
             original_filename=original_filename,
             live_photo_video_id=live_photo_video_id,
         )
+
+        if asset_id and self.sync_metadata and (syno_desc or syno_fav):
+            uploader.immich.update_asset(
+                asset_id,
+                description=syno_desc or None,
+                is_favorite=syno_fav if syno_fav else None,
+            )
 
         if self.delete_after and asset_id:
             for local_path in (filepath, motion_path):
@@ -966,7 +989,9 @@ class Migrator:
         already_done = self.checkpoint.is_album_done(passphrase) or (
             legacy_key != passphrase and self.checkpoint.is_album_done(legacy_key)
         )
-        if self.retry_failed_only:
+        if self.sync_mode:
+            already_done = False
+        elif self.retry_failed_only:
             if not self.checkpoint.has_failed_items(source="synology"):
                 return
             try:
@@ -1561,7 +1586,10 @@ class Migrator:
             if not self.control.check():
                 break
 
-            if self.retry_failed_only:
+            if self.sync_mode:
+                already_done = False
+                reopening = False
+            elif self.retry_failed_only:
                 failed_ids = self.checkpoint.failed_item_ids(
                     source="synology", user=session.name
                 )
@@ -1676,7 +1704,10 @@ class Migrator:
         if not owner:
             self._log("⚠ Shared Space: no owner session configured, skipping")
             return
-        if self.retry_failed_only:
+        if self.sync_mode:
+            already_done = False
+            reopening = False
+        elif self.retry_failed_only:
             failed_ids = self.checkpoint.failed_item_ids(source="synology")
             if not failed_ids:
                 return

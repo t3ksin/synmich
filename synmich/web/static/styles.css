@@ -139,6 +139,7 @@ html, body {
 .tab:hover { background: var(--hover); color: var(--text); }
 .tab.active[data-accent="green"] { background: var(--green); border-color: var(--green); color: #fff; }
 .tab.active[data-accent="purple"] { background: var(--purple); border-color: var(--purple); color: #fff; }
+.tab.active[data-accent="cyan"] { background: var(--cyan); border-color: var(--cyan); color: #081218; }
 .tab.active[data-accent="blue"] { background: var(--blue); border-color: var(--blue); color: #fff; }
 .tab.active[data-accent="amber"] { background: var(--amber); border-color: var(--amber); color: #111; }
 .tab.active[data-accent="red"] { background: var(--red); border-color: var(--red); color: #fff; }
@@ -285,6 +286,8 @@ input:focus, select:focus {
 .btn-blue:hover:not(:disabled) { background: var(--blue-dk); }
 .btn-purple { background: var(--purple); }
 .btn-purple:hover:not(:disabled) { background: var(--purple-dk); }
+.btn-cyan { background: var(--cyan); color: #081218; }
+.btn-cyan:hover:not(:disabled) { background: #23a89c; }
 .btn-amber { background: var(--amber); color: #111; }
 .btn-amber:hover:not(:disabled) { background: var(--amber-dk); }
 .btn-red { background: var(--red); }

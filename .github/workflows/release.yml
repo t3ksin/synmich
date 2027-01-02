@@ -2,6 +2,8 @@ name: Release Binaries
 
 on:
   push:
+    branches:
+      - "v3.0.0"
     tags:
       - "v*"
   workflow_dispatch:

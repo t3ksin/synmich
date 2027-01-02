@@ -76,24 +76,24 @@ jobs:
         shell: pwsh
         run: |
           .\dist\synmich\synmich.exe --version
-          python -c "
-          import subprocess, time, urllib.request, json
-          p = subprocess.Popen([r'.\dist\synmich\synmich.exe', 'web', '--host', '127.0.0.1', '--port', '18765', '--no-browser'])
+          @'
+          import json, subprocess, time, urllib.request
+          p = subprocess.Popen([r".\dist\synmich\synmich.exe", "web", "--host", "127.0.0.1", "--port", "18765", "--no-browser"])
           try:
               for _ in range(40):
                   try:
-                      with urllib.request.urlopen('http://127.0.0.1:18765/api/health', timeout=1) as r:
+                      with urllib.request.urlopen("http://127.0.0.1:18765/api/health", timeout=1) as r:
                           d = json.loads(r.read())
-                          assert d['status'] == 'ok'
+                          assert d["status"] == "ok", d
                           break
                   except Exception:
                       time.sleep(0.25)
               else:
-                  raise RuntimeError('Web UI failed to start on Windows')
+                  raise RuntimeError("Web UI failed to start on Windows")
           finally:
               p.terminate()
               p.wait(timeout=5)
-          "
+          '@ | python -
 
       - name: Sign & notarize macOS app (when Apple secrets are configured)
         if: runner.os == 'macOS'

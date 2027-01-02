@@ -926,9 +926,16 @@ def create_app(
                 if cand.exists() and cand.is_dir():
                     roots.append({"name": cand.name or str(cand), "path": str(cand)})
         elif os.name == "nt":
+            home = Path.home()
+            if home.exists() and home.is_dir():
+                roots.append({"name": "Home", "path": str(home.resolve())})
             for letter in string.ascii_uppercase:
                 drive = Path(f"{letter}:\\")
-                if drive.exists():
+                try:
+                    exists = drive.exists()
+                except OSError:
+                    exists = False
+                if exists:
                     roots.append({"name": f"{letter}:\\", "path": str(drive)})
         else:
             for label, cand in (

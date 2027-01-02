@@ -1,12 +1,17 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for Synmich v3.0.0 standalone builds (macOS / Windows / Linux)."""
 
+import os
 import sys
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_submodules
 
 ROOT = Path(SPECPATH).parent
+SIGN_IDENTITY = os.environ.get("APPLE_SIGN_IDENTITY") or None
+ENTITLEMENTS = str(ROOT / "packaging" / "entitlements.plist")
+ICON_MAC = str(ROOT / "packaging" / "synmich.icns")
+ICON_WIN = str(ROOT / "packaging" / "synmich.ico")
 
 hidden_imports = (
     collect_submodules("uvicorn")
@@ -55,6 +60,9 @@ exe = EXE(
     strip=False,
     upx=False,
     console=(sys.platform != "darwin"),
+    icon=(ICON_WIN if sys.platform == "win32" else (ICON_MAC if sys.platform == "darwin" else None)),
+    codesign_identity=SIGN_IDENTITY,
+    entitlements_file=ENTITLEMENTS if sys.platform == "darwin" else None,
 )
 
 coll = COLLECT(
@@ -70,9 +78,11 @@ if sys.platform == "darwin":
     app = BUNDLE(
         coll,
         name="Synmich.app",
+        icon=ICON_MAC,
         bundle_identifier="com.t3ksin.synmich",
         info_plist={
             "CFBundleShortVersionString": "3.0.0",
+            "CFBundleDisplayName": "Synmich",
             "NSHighResolutionCapable": True,
         },
     )

@@ -77,6 +77,50 @@ jobs:
         run: |
           .\dist\synmich\synmich.exe --version
 
+      - name: Sign & notarize macOS app (when Apple secrets are configured)
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$APPLE_CERTIFICATE_P12_BASE64" ] || [ -z "$APPLE_ID" ]; then
+            echo "Apple signing secrets not configured; skipping codesign/notarization."
+            exit 0
+          fi
+
+          KEYCHAIN="$RUNNER_TEMP/synmich-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 16)"
+          P12_PATH="$RUNNER_TEMP/cert.p12"
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$P12_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN"
+          security import "$P12_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security list-keychain -d user -s "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN"
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | grep "Developer ID Application" | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')"
+          echo "Signing with identity: $IDENTITY"
+
+          find dist/Synmich.app/Contents -type f \( -name "*.so" -o -name "*.dylib" -o -perm -111 \) | while read -r bin; do
+            codesign --force --options runtime --timestamp --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$bin"
+          done
+          codesign --force --options runtime --timestamp --entitlements packaging/entitlements.plist --sign "$IDENTITY" dist/Synmich.app
+          codesign --verify --deep --strict --verbose=2 dist/Synmich.app
+
+          ditto -c -k --sequesterRsrc --keepParent dist/Synmich.app "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --wait
+          xcrun stapler staple dist/Synmich.app
+          spctl --assess --type execute --verbose=4 dist/Synmich.app
+
       - name: Package artifact (macOS)
         if: runner.os == 'macOS'
         run: |

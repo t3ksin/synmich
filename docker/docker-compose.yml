@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   synmich:
     build:
@@ -7,12 +5,14 @@ services:
       dockerfile: docker/Dockerfile
     image: synmich:latest
     container_name: synmich
+    ports:
+      - "8080:8080"
+    environment:
+      # Recommended when exposing Synmich on your LAN:
+      # SYNMICH_PASSWORD: "choose-a-strong-password"
+      TZ: Europe/Zurich
     volumes:
       - ./config:/config
       - ./data:/data
-    stdin_open: true
-    tty: true
-    command: ["--help"]
-    # To run interactively:
-    #   docker-compose run --rm synmich init
-    #   docker-compose run --rm synmich migrate
+      - ./takeout:/takeout:ro
+    restart: unless-stopped

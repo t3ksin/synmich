@@ -2,6 +2,44 @@
 
 ## [Unreleased]
 
+## [3.0.0] - 2027-01-02
+
+### Added
+
+- **Web UI (Docker & local desktop).** New FastAPI + zero-build browser
+  interface (`synmich web`, now also launched by `synmich gui`) faithfully
+  preserving Synmich's dark technical layout while adding live SSE progress,
+  an interactive 2FA OTP prompt, a server-side folder/ZIP browser for Docker,
+  a workers slider, and optional password protection (`SYNMICH_PASSWORD`)
+  when exposed on a LAN. The legacy Tkinter UI remains accessible via
+  `synmich gui --legacy-tk`.
+- **Google Takeout → Immich (`synmich takeout` & Web UI tab).** Stream
+  multiple split Google Takeout `.zip` archives (or extracted folders)
+  directly into Immich without decompressing everything upfront. Handles
+  cross-ZIP JSON sidecars, `.supplemental-metadata.json`, 46-character
+  truncation, `(1)` numbered duplicates, multilingual `-edited` suffixes and
+  year folders, Trash filtering, Archive/Favorite/GPS/Description metadata
+  restoration (`PUT /api/assets/{id}`), album deduplication, Live Photo
+  pairing, and a fast Dry-run preview.
+- **Unified SQLite checkpoint & "Retry failed only".** Replaced full-file JSON
+  checkpoint rewrites with a WAL-mode SQLite database per config hash
+  (`~/.config/synmich/checkpoints/<hash>.sqlite3`) with automatic one-time
+  migration from v2.x JSON checkpoints (`.json.v2-backup` preserved). Added
+  `synmich migrate --retry-failed`, `synmich takeout --retry-failed`, a
+  dedicated **Failures & Duplicates** view with error-code breakdown, and CSV
+  export.
+- **Standalone executables (no Python required).** Added `synmich/launcher.py`,
+  `packaging/synmich.spec`, and `.github/workflows/release.yml` to build and
+  publish ready-to-run macOS (`arm64`), Windows (`x64`), and Linux (`x64`)
+  bundles plus Python wheels and `SHA256SUMS.txt` on every `v*` tag.
+- **Docker Web UI by default.** Updated `docker/Dockerfile` and
+  `docker/docker-compose.yml` to serve the Web UI on port `8080` with
+  `/config`, `/data`, and `/takeout` mounts.
+
+### Changed
+
+- Removed the duplicate `stats2` CLI alias (use `synmich stats`).
+
 ## [2.4.3] - 2026-12-29
 
 ### Fixed

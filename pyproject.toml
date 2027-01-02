@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synmich"
-version = "2.4.3"
-description = "Synology Photos → Immich migration & local backup, with a GUI and shared-album support"
+version = "3.0.0"
+description = "Synology Photos & Google Takeout → Immich migration & local backup, with a Web UI and standalone binaries"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
@@ -46,7 +46,13 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
 gui = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
     "customtkinter>=5.2",
     "Pillow>=10",
 ]
@@ -54,6 +60,7 @@ dev = [
     "ruff>=0.1",
     "pytest>=7",
     "pytest-cov>=4",
+    "httpx>=0.27",
 ]
 
 [project.scripts]
@@ -69,6 +76,7 @@ include = ["synmich*"]
 
 [tool.setuptools.package-data]
 "synmich.gui" = ["assets/*.png"]
+"synmich.web" = ["static/*"]
 
 [tool.ruff]
 line-length = 100

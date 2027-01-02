@@ -2,12 +2,12 @@
 
 <img src="docs/synmich-logo.png" alt="synmich" width="500">
 
-### Migrate Synology Photos to Immich — or a local backup — properly: albums, sharing and all.
+### Migrate Synology Photos & Google Takeout to Immich — or a local backup — properly: albums, sharing and all.
 
-![version](https://img.shields.io/badge/version-2.4.3-1D9E75)
+![version](https://img.shields.io/badge/version-3.0.0-1D9E75)
 ![license](https://img.shields.io/badge/license-MIT-blue)
 ![python](https://img.shields.io/badge/python-3.9%2B-3776AB)
-![platform](https://img.shields.io/badge/GUI%20%2B%20CLI-1e2a36)
+![platform](https://img.shields.io/badge/Web%20UI%20%2B%20Docker%20%2B%20CLI-1e2a36)
 ![stars](https://img.shields.io/github/stars/t3ksin/synmich?style=social)
 
 <br>
@@ -46,13 +46,17 @@ Instead, synmich migrates **each Synology user into their own Immich account**, 
 
 The graphical app is the easiest way to use synmich — one window, dark theme, no command line. Install it via the **Quick start** below, then run `synmich gui`.
 
-**Three operations, as tabs (top-right):**
+**Five operations, as tabs (top bar) — available locally (`synmich web` / standalone binary) or in Docker (`http://<nas>:8080`):**
 
 | Tab | What it does |
 | --- | --- |
-| **Synology to Immich** | Migrate your Synology Photos (albums + timeline) into Immich — each user into their own account, **keeping the original owners, shared albums and permissions** from Synology |
-| **Synology to local** | Download your Synology albums to a folder on this computer (no Immich needed) |
-| **Immich Album Manager** | Browse and rename your Immich albums, grouped per user |
+| **Synology to Immich** | Migrate your Synology Photos (albums + Shared Space + timeline) into Immich — each user into their own account, **keeping the original owners, shared albums and permissions** from Synology, with **Retry failed only** |
+| **Google Takeout** | Stream multiple Google Takeout `.zip` archives (or folders) straight into Immich — cross-ZIP JSON sidecars, dates, GPS, descriptions, favorites, Live Photos, albums, and a **Dry-run preview** |
+| **Synology to local** | Download your Synology albums to a folder on this computer with SQLite resume (no Immich needed) |
+| **Immich Albums** | Browse and rename your Immich albums, grouped per user |
+| **Failures & Duplicates** | Inspect unresolved errors grouped by error code, browse SHA1 duplicates, export CSV reports, and retry only failed items |
+
+> **No Python?** Download the ready-to-run standalone executable for **macOS**, **Windows**, or **Linux** from [GitHub Releases](https://github.com/t3ksin/synmich/releases), or launch the **Docker Web UI** (`docker compose -f docker/docker-compose.yml up -d`). The legacy Tkinter UI remains available via `synmich gui --legacy-tk`.
 
 **Left panel — Settings (always there):**
 - **Servers.** Your Synology and Immich addresses (an IP with a port is fine, e.g. `192.168.0.2:5000`).

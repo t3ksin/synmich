@@ -401,6 +401,50 @@ class ImmichClient:
             None,
         )
 
+    def update_asset(
+        self,
+        asset_id: str,
+        *,
+        description: Optional[str] = None,
+        latitude: Optional[float] = None,
+        longitude: Optional[float] = None,
+        is_favorite: Optional[bool] = None,
+        is_archived: Optional[bool] = None,
+        date_time_original: Optional[str] = None,
+    ) -> bool:
+        """Update metadata on an existing Immich asset via PUT /api/assets/{id}."""
+        payload: Dict[str, Any] = {}
+        if description is not None and description != "":
+            payload["description"] = description
+        if latitude is not None and longitude is not None:
+            if not (latitude == 0.0 and longitude == 0.0):
+                payload["latitude"] = latitude
+                payload["longitude"] = longitude
+        if is_favorite is not None:
+            payload["isFavorite"] = bool(is_favorite)
+        if is_archived is not None:
+            payload["isArchived"] = bool(is_archived)
+        if date_time_original:
+            payload["dateTimeOriginal"] = date_time_original
+        if not payload:
+            return True
+
+        def _do():
+            r = self._request(
+                "put",
+                f"{self.base_url}/assets/{asset_id}",
+                headers=self._headers({"Content-Type": "application/json"}),
+                json=payload,
+                timeout=self.timeout,
+            )
+            r.raise_for_status()
+            return True
+
+        try:
+            return bool(self._retry(_do))
+        except Exception:
+            return False
+
     def add_assets_to_album(
         self, album_id: str, asset_ids: List[str]
     ) -> Tuple[int, int]:

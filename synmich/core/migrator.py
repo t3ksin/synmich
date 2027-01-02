@@ -351,6 +351,7 @@ class Migrator:
         stats: MigrationStats,
         control: MigrationControl,
         dry_run: bool = False,
+        retry_failed_only: bool = False,
     ):
         self.config = config
         self.sessions = sessions
@@ -358,6 +359,7 @@ class Migrator:
         self.stats = stats
         self.control = control
         self.dry_run = dry_run
+        self.retry_failed_only = retry_failed_only
 
         self.sessions_by_name: Dict[str, UserSession] = {
             s.name: s for s in sessions
@@ -656,6 +658,7 @@ class Migrator:
         folder: Path,
         uploader: UserSession,
         source: Optional[UserSession] = None,
+        scope_key: str = "",
     ) -> Tuple[Optional[str], str]:
         """Returns (immich_asset_id or None, uploader_name)."""
 
@@ -663,6 +666,7 @@ class Migrator:
             return None, uploader.name
 
         syno_id = str(item["id"])
+        item_filename = item.get("filename", "")
 
         # Already uploaded?
         existing = self.checkpoint.is_uploaded(
@@ -746,14 +750,16 @@ class Migrator:
                         )
             if existing_id:
                 self.checkpoint.mark_linked(
-                    uploader.name, syno_id, existing_id
+                    uploader.name, syno_id, existing_id,
+                    filename=item_filename, scope_key=scope_key,
                 )
                 self.stats.bump("linked")
                 self._log(f"🔗 Linked (external): {filename}")
                 return existing_id, uploader.name
             if not self.external_library_fallback_upload:
                 self.checkpoint.mark_failed(
-                    uploader.name, syno_id, error="external_match_not_found"
+                    uploader.name, syno_id, error="external_match_not_found",
+                    filename=item_filename, scope_key=scope_key,
                 )
                 self.stats.bump("failed")
                 self._log(
@@ -791,7 +797,8 @@ class Migrator:
         ))
         if not filepath:
             self.checkpoint.mark_failed(
-                uploader.name, syno_id, error="download_failed"
+                uploader.name, syno_id, error="download_failed",
+                filename=item_filename, scope_key=scope_key,
             )
             self.stats.bump("failed")
             self._log(
@@ -802,7 +809,8 @@ class Migrator:
 
         if item.get("type") == "live" and motion_path is None:
             self.checkpoint.mark_failed(
-                uploader.name, syno_id, error="live_photo_motion_missing"
+                uploader.name, syno_id, error="live_photo_motion_missing",
+                filename=item_filename, scope_key=scope_key,
             )
             self.stats.bump("failed")
             self._log(
@@ -853,7 +861,8 @@ class Migrator:
                     f"({motion_err}) — kept for retry"
                 )
                 self.checkpoint.mark_failed(
-                    uploader.name, syno_id, error=motion_err or "motion_upload_failed"
+                    uploader.name, syno_id, error=motion_err or "motion_upload_failed",
+                    filename=item_filename, scope_key=scope_key,
                 )
                 self.stats.bump("failed")
                 return None, uploader.name
@@ -885,6 +894,8 @@ class Migrator:
             self.checkpoint.mark_uploaded(
                 uploader.name, syno_id, asset_id,
                 was_duplicate=was_dup,
+                filename=original_filename,
+                scope_key=scope_key,
             )
             if was_dup:
                 self.stats.bump("duplicate")
@@ -899,7 +910,9 @@ class Migrator:
                 self.stats.bump("uploaded")
         else:
             self.checkpoint.mark_failed(
-                uploader.name, syno_id, error=err or "upload_failed"
+                uploader.name, syno_id, error=err or "upload_failed",
+                filename=original_filename,
+                scope_key=scope_key,
             )
             self.stats.bump("failed")
             if err:
@@ -953,7 +966,19 @@ class Migrator:
         already_done = self.checkpoint.is_album_done(passphrase) or (
             legacy_key != passphrase and self.checkpoint.is_album_done(legacy_key)
         )
-        if already_done and owner_guess and self.checkpoint.has_failed_items():
+        if self.retry_failed_only:
+            if not self.checkpoint.has_failed_items(source="synology"):
+                return
+            try:
+                probe_items = owner_guess.syno.list_items(album_id=album["id"]) if owner_guess else []
+            except Exception as e:
+                self._log(f"✖ Check failed items in '{name}': {e}")
+                return
+            if not self.checkpoint.has_failed_items([str(it["id"]) for it in probe_items]):
+                return
+            already_done = False
+            self._log(f"↻ Retry failed only — album: {name}")
+        elif already_done and owner_guess and self.checkpoint.has_failed_items():
             # Older versions marked albums done despite failed downloads.
             # Reopen only albums containing unresolved failures, without
             # forcing users to reset all of their migration progress.
@@ -1073,15 +1098,21 @@ class Migrator:
             / safe_name(name)
         )
 
+        if self.retry_failed_only:
+            failed_ids = self.checkpoint.failed_item_ids(source="synology")
+            items = [it for it in items if str(it["id"]) in failed_ids]
+            if not items:
+                return
+
         self.stats.begin_items(len(items))
 
         if self.workers <= 1:
             self._process_items_sequential(
-                items, folder, uploaded_by_uploader, source=owner
+                items, folder, uploaded_by_uploader, source=owner, scope_key=passphrase
             )
         else:
             self._process_items_parallel(
-                items, folder, uploaded_by_uploader, source=owner
+                items, folder, uploaded_by_uploader, source=owner, scope_key=passphrase
             )
 
         if not self.control.check():
@@ -1260,15 +1291,23 @@ class Migrator:
                 / safe_name(name)
             )
 
+            if self.retry_failed_only:
+                failed_ids = self.checkpoint.failed_item_ids(
+                    source="synology", user=user_session.name
+                )
+                user_items = [it for it in user_items if str(it["id"]) in failed_ids]
+                if not user_items:
+                    continue
+
             self.stats.begin_items(len(user_items))
 
             if self.workers <= 1:
                 self._process_items_sequential(
-                    user_items, folder, uploaded_by_uploader, source=list_owner
+                    user_items, folder, uploaded_by_uploader, source=list_owner, scope_key=passphrase
                 )
             else:
                 self._process_items_parallel(
-                    user_items, folder, uploaded_by_uploader, source=list_owner
+                    user_items, folder, uploaded_by_uploader, source=list_owner, scope_key=passphrase
                 )
 
             if not self.control.check():
@@ -1361,6 +1400,7 @@ class Migrator:
         folder: Path,
         uploaded_by_uploader: Dict[str, List[str]],
         source: Optional[UserSession] = None,
+        scope_key: str = "",
     ) -> None:
         for item in items:
             if not self.control.check():
@@ -1371,7 +1411,7 @@ class Migrator:
             if not uploader:
                 continue
             asset_id, name = self._process_one_asset(
-                item, folder, uploader, source=source
+                item, folder, uploader, source=source, scope_key=scope_key
             )
             if asset_id:
                 uploaded_by_uploader.setdefault(
@@ -1387,6 +1427,7 @@ class Migrator:
         folder: Path,
         uploaded_by_uploader: Dict[str, List[str]],
         source: Optional[UserSession] = None,
+        scope_key: str = "",
     ) -> None:
         with ThreadPoolExecutor(
             max_workers=self.workers
@@ -1406,6 +1447,7 @@ class Migrator:
                     folder,
                     uploader,
                     source=source,
+                    scope_key=scope_key,
                 )
                 futures[fut] = item
 
@@ -1519,15 +1561,24 @@ class Migrator:
             if not self.control.check():
                 break
 
-            already_done = self.checkpoint.is_timeline_done(session.name)
-            reopening = already_done and self.checkpoint.has_failed_items(
-                user=session.name
-            )
-            if already_done and not reopening:
-                self._log(
-                    f"⏭ Timeline {session.name} already done"
+            if self.retry_failed_only:
+                failed_ids = self.checkpoint.failed_item_ids(
+                    source="synology", user=session.name
                 )
-                continue
+                if not failed_ids:
+                    continue
+                reopening = True
+                already_done = False
+            else:
+                already_done = self.checkpoint.is_timeline_done(session.name)
+                reopening = already_done and self.checkpoint.has_failed_items(
+                    user=session.name
+                )
+                if already_done and not reopening:
+                    self._log(
+                        f"⏭ Timeline {session.name} already done"
+                    )
+                    continue
 
             failures_before = self.stats.failed
             self.stats.current_album = (
@@ -1546,7 +1597,17 @@ class Migrator:
                 )
                 continue
 
-            if reopening:
+            if self.retry_failed_only:
+                failed_ids = self.checkpoint.failed_item_ids(
+                    source="synology", user=session.name
+                )
+                items = [it for it in items if str(it["id"]) in failed_ids]
+                if not items:
+                    continue
+                self._log(
+                    f"↻ Retry failed only — timeline {session.name}: {len(items)} item(s)"
+                )
+            elif reopening:
                 if not self.checkpoint.has_failed_items(
                     [str(it["id"]) for it in items], user=session.name
                 ):
@@ -1576,11 +1637,11 @@ class Migrator:
 
             if self.workers <= 1:
                 self._process_items_sequential(
-                    items, folder, uploaded_by_uploader
+                    items, folder, uploaded_by_uploader, scope_key=f"timeline:{session.name}"
                 )
             else:
                 self._process_items_parallel(
-                    items, folder, uploaded_by_uploader
+                    items, folder, uploaded_by_uploader, scope_key=f"timeline:{session.name}"
                 )
 
             if not self.control.check():
@@ -1615,11 +1676,18 @@ class Migrator:
         if not owner:
             self._log("⚠ Shared Space: no owner session configured, skipping")
             return
-        already_done = self.checkpoint.is_shared_space_done()
-        reopening = already_done and self.checkpoint.has_failed_items()
-        if already_done and not reopening:
-            self._log("⏭ Shared Space already done")
-            return
+        if self.retry_failed_only:
+            failed_ids = self.checkpoint.failed_item_ids(source="synology")
+            if not failed_ids:
+                return
+            already_done = False
+            reopening = True
+        else:
+            already_done = self.checkpoint.is_shared_space_done()
+            reopening = already_done and self.checkpoint.has_failed_items()
+            if already_done and not reopening:
+                self._log("⏭ Shared Space already done")
+                return
 
         failures_before = self.stats.failed
         self.stats.current_step = "shared_space"
@@ -1633,7 +1701,13 @@ class Migrator:
             self._log(f"✖ Shared Space list: {e}")
             return
 
-        if reopening:
+        if self.retry_failed_only:
+            failed_ids = self.checkpoint.failed_item_ids(source="synology")
+            items = [it for it in items if str(it["id"]) in failed_ids]
+            if not items:
+                return
+            self._log(f"↻ Retry failed only — Shared Space: {len(items)} item(s)")
+        elif reopening:
             if not self.checkpoint.has_failed_items(
                 [str(it["id"]) for it in items]
             ):
@@ -1660,11 +1734,11 @@ class Migrator:
 
         if self.workers <= 1:
             self._process_items_sequential(
-                items, folder, uploaded_by_uploader
+                items, folder, uploaded_by_uploader, scope_key="shared_space"
             )
         else:
             self._process_items_parallel(
-                items, folder, uploaded_by_uploader
+                items, folder, uploaded_by_uploader, scope_key="shared_space"
             )
 
         if not self.control.check():

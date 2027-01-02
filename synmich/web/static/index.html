@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>Synmich</title>
+  <link rel="icon" type="image/png" href="/assets/icon.png" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Auth Gate (shown only when Docker / LAN password auth is active) -->
+  <div id="auth-gate" class="auth-gate hidden">
+    <div class="auth-card">
+      <img src="/assets/logo.png" alt="SYNMICH" class="brand-logo" />
+      <p class="muted">Enter the Synmich Web UI password to unlock access.</p>
+      <form id="auth-form" class="stack">
+        <input id="auth-password" type="password" placeholder="Access password" required autocomplete="current-password" />
+        <button type="submit" class="btn btn-green btn-block">Unlock</button>
+        <div id="auth-error" class="form-error"></div>
+      </form>
+    </div>
+  </div>
+
+  <div id="app-shell" class="app-shell">
+    <!-- LEFT SIDEBAR: Settings -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img src="/assets/logo.png" alt="SYNMICH" class="brand-logo" />
+        <span id="app-version" class="version-pill">3.0.0</span>
+      </div>
+      <p class="tagline">Migrate Synology Photos &amp; Google Takeout to Immich</p>
+
+      <div class="sidebar-scroll">
+        <section class="card">
+          <h2 class="card-title">Servers</h2>
+          <div id="syno-url-group" class="field">
+            <label for="cfg-syno-url">Synology address (with port)</label>
+            <input id="cfg-syno-url" type="text" placeholder="e.g. 192.168.0.2:5000" />
+          </div>
+          <div id="immich-url-group" class="field">
+            <label for="cfg-immich-url">Immich address (with port)</label>
+            <input id="cfg-immich-url" type="text" placeholder="e.g. 192.168.0.2:2283" />
+          </div>
+          <label id="syno-ssl-group" class="check-row">
+            <input id="cfg-verify-ssl" type="checkbox" />
+            <span>Verify SSL certificate</span>
+          </label>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2 class="card-title">Users</h2>
+            <span id="users-count" class="badge badge-green">0</span>
+          </div>
+          <p id="users-hint" class="hint">
+            Users migrated to Immich (Synology login + Immich API key, or Immich API key only for Takeout).
+          </p>
+          <div id="users-list" class="users-list"></div>
+          <div class="stack-sm">
+            <button id="btn-add-user" type="button" class="btn btn-green btn-block">+ Add user</button>
+            <button id="btn-check-nas" type="button" class="btn btn-blue btn-block">Check NAS users</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <button id="btn-save-settings" type="button" class="btn btn-green btn-block">Save settings</button>
+          <p class="hint">Saves your servers and accounts locally on this host (no photos touched).</p>
+          <div id="settings-status" class="status-line"></div>
+          <button id="btn-open-reset" type="button" class="btn btn-grey btn-block" style="margin-top: 8px;">Reset…</button>
+        </section>
+      </div>
+
+      <div class="sidebar-footer">
+        <button id="btn-open-stats" type="button" class="btn btn-grey">Stats</button>
+        <button id="btn-open-doctor" type="button" class="btn btn-grey">Doctor</button>
+      </div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE -->
+    <main class="main">
+      <!-- Top Mode Tabs -->
+      <header class="topbar">
+        <nav class="tabs" role="tablist" aria-label="Operations">
+          <button class="tab active" data-tab="synology" data-accent="green" role="tab" aria-selected="true">Synology to Immich</button>
+          <button class="tab" data-tab="takeout" data-accent="purple" role="tab" aria-selected="false">Google Takeout</button>
+          <button class="tab" data-tab="backup" data-accent="blue" role="tab" aria-selected="false">Synology to local</button>
+          <button class="tab" data-tab="albums" data-accent="amber" role="tab" aria-selected="false">Immich Albums</button>
+          <button class="tab" data-tab="failures" data-accent="red" role="tab" aria-selected="false">
+            Failures &amp; Duplicates
+            <span id="nav-fail-badge" class="tab-badge hidden">0</span>
+          </button>
+        </nav>
+      </header>
+
+      <!-- Tab Panels -->
+      <div class="workspace">
+        <!-- TAB 1: Synology to Immich -->
+        <section id="panel-synology" class="tab-panel active">
+          <div class="panel-header">
+            <h1>Synology to Immich</h1>
+            <p class="muted">Migrate Synology Photos albums, shared permissions, Shared Space, and full timelines into each user's Immich account.</p>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Options</h2>
+            <div class="options-grid">
+              <div>
+                <div class="opt-label">Albums to migrate</div>
+                <div class="segmented" data-group="syno-albums-mode">
+                  <button type="button" class="seg active" data-value="all">All albums</button>
+                  <button type="button" class="seg" data-value="select">Specific albums</button>
+                </div>
+              </div>
+              <div>
+                <div class="opt-label">Shared albums</div>
+                <div class="segmented" data-group="syno-shared-mode">
+                  <button type="button" class="seg active" data-value="link">mirror-syno</button>
+                  <button type="button" class="seg" data-value="duplicate">separate</button>
+                  <button type="button" class="seg" data-value="ignore">skip</button>
+                </div>
+                <div id="shared-mode-desc" class="hint">Keep Synology's exact sharing, owners and permissions.</div>
+              </div>
+            </div>
+
+            <div class="checks-stack">
+              <label class="check-row">
+                <input id="opt-timeline" type="checkbox" checked />
+                <span>Also migrate each user's full timeline (recommended)</span>
+              </label>
+              <label class="check-row">
+                <input id="opt-shared-space" type="checkbox" checked />
+                <span>Include Synology Shared Space (Team library)</span>
+              </label>
+              <label class="check-row">
+                <input id="opt-external" type="checkbox" />
+                <span>Photos already in Immich via an external library (link only; unmatched reported for retry)</span>
+              </label>
+            </div>
+
+            <div class="workers-row">
+              <label for="opt-workers">Parallel workers: <strong id="opt-workers-val">4</strong></label>
+              <input id="opt-workers" type="range" min="1" max="16" value="4" />
+              <span class="hint">Lower to 1–2 if your NAS returns HTTP 502 under heavy load.</span>
+            </div>
+          </div>
+
+          <div id="syno-albums-card" class="card hidden">
+            <div class="card-head">
+              <h2 class="card-title">Select Albums</h2>
+              <div class="row-actions">
+                <button id="btn-load-syno-albums" type="button" class="btn btn-blue btn-sm">Load albums</button>
+                <span id="syno-sel-count" class="badge badge-green">0 selected</span>
+                <input id="syno-album-search" type="search" class="input-sm" placeholder="Filter albums…" />
+                <button id="btn-syno-check-all" type="button" class="btn btn-grey btn-sm">Check all</button>
+                <button id="btn-syno-uncheck-all" type="button" class="btn btn-grey btn-sm">Uncheck all</button>
+              </div>
+            </div>
+            <div id="syno-albums-box" class="albums-box">
+              <p class="muted">Click "Load albums" to pick specific albums per user.</p>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button id="btn-start-syno" type="button" class="btn btn-green btn-lg">START MIGRATION</button>
+            <button id="btn-retry-syno" type="button" class="btn btn-amber btn-lg hidden">RETRY FAILED ONLY (<span id="retry-syno-count">0</span>)</button>
+          </div>
+        </section>
+
+        <!-- TAB 2: Google Takeout -->
+        <section id="panel-takeout" class="tab-panel">
+          <div class="panel-header">
+            <h1>Google Takeout to Immich</h1>
+            <p class="muted">Stream multiple Google Takeout <code>.zip</code> archives (or extracted folders) straight into Immich — cross-ZIP JSON sidecars, dates, GPS, descriptions, favorites, Live Photos, and albums preserved.</p>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Source &amp; Target Account</h2>
+            <div class="field-row">
+              <div class="field grow">
+                <label for="takeout-path">Folder containing Takeout .zip archives (or extracted folder)</label>
+                <div class="input-with-btn">
+                  <input id="takeout-path" type="text" placeholder="/takeout or /Users/.../Downloads/Takeout" />
+                  <button id="btn-browse-takeout" type="button" class="btn btn-blue">Browse…</button>
+                </div>
+              </div>
+              <div class="field" style="min-width: 210px;">
+                <label for="takeout-user">Target Immich user</label>
+                <select id="takeout-user"></select>
+              </div>
+            </div>
+
+            <div class="options-grid" style="margin-top: 12px;">
+              <div>
+                <div class="opt-label">Edited photos (<code>-edited</code> / <code>-modifié</code>)</div>
+                <div class="segmented" data-group="takeout-edited-mode">
+                  <button type="button" class="seg active" data-value="both">Keep both</button>
+                  <button type="button" class="seg" data-value="edited-only">Edited only</button>
+                  <button type="button" class="seg" data-value="original-only">Original only</button>
+                </div>
+              </div>
+              <div>
+                <div class="opt-label">Options</div>
+                <label class="check-row">
+                  <input id="takeout-include-trash" type="checkbox" />
+                  <span>Include Trash / Corbeille folder</span>
+                </label>
+                <div class="workers-row" style="margin-top: 6px;">
+                  <label for="takeout-workers">Workers: <strong id="takeout-workers-val">4</strong></label>
+                  <input id="takeout-workers" type="range" min="1" max="16" value="4" />
+                </div>
+              </div>
+            </div>
+
+            <div class="row-actions" style="margin-top: 14px;">
+              <button id="btn-takeout-scan" type="button" class="btn btn-purple">Scan &amp; Preview (Dry-run)</button>
+              <span id="takeout-scan-status" class="muted"></span>
+            </div>
+          </div>
+
+          <div id="takeout-preview-card" class="card hidden">
+            <h2 class="card-title">Dry-Run Preview</h2>
+            <div id="takeout-preview-grid" class="kpi-grid"></div>
+            <div id="takeout-albums-preview" class="chip-list"></div>
+          </div>
+
+          <div class="action-bar">
+            <button id="btn-start-takeout" type="button" class="btn btn-purple btn-lg">START TAKEOUT IMPORT</button>
+            <button id="btn-retry-takeout" type="button" class="btn btn-amber btn-lg hidden">RETRY FAILED TAKEOUT (<span id="retry-takeout-count">0</span>)</button>
+          </div>
+        </section>
+
+        <!-- TAB 3: Synology to local -->
+        <section id="panel-backup" class="tab-panel">
+          <div class="panel-header">
+            <h1>Synology to local</h1>
+            <p class="muted">Download Synology Photos albums and timelines to a local folder with SQLite resume (no Immich required).</p>
+          </div>
+
+          <div class="card">
+            <h2 class="card-title">Options</h2>
+            <div class="field">
+              <label for="backup-dest">Destination folder</label>
+              <div class="input-with-btn">
+                <input id="backup-dest" type="text" placeholder="/data/backup or /Users/.../SynologyBackup" />
+                <button id="btn-browse-backup" type="button" class="btn btn-blue">Browse…</button>
+              </div>
+              <div id="backup-space" class="hint"></div>
+            </div>
+
+            <div class="options-grid" style="margin-top: 12px;">
+              <div>
+                <div class="opt-label">Shared albums</div>
+                <div class="segmented" data-group="backup-owner-mode">
+                  <button type="button" class="seg active" data-value="all">All photos</button>
+                  <button type="button" class="seg" data-value="owner">Owner only</button>
+                </div>
+              </div>
+              <div>
+                <div class="opt-label">Timeline</div>
+                <label class="check-row">
+                  <input id="backup-timeline" type="checkbox" checked />
+                  <span>Also back up each account's full timeline</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button id="btn-start-backup" type="button" class="btn btn-blue btn-lg">START LOCAL BACKUP</button>
+          </div>
+        </section>
+
+        <!-- TAB 4: Immich Album Manager -->
+        <section id="panel-albums" class="tab-panel">
+          <div class="panel-header">
+            <h1>Immich Album Manager</h1>
+            <p class="muted">Browse and rename existing Immich albums per user (read &amp; rename only — albums are never deleted).</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Immich Albums</h2>
+              <div class="row-actions">
+                <button id="btn-load-immich-albums" type="button" class="btn btn-amber btn-sm">Load Immich albums</button>
+                <input id="immich-album-search" type="search" class="input-sm" placeholder="Filter albums…" />
+              </div>
+            </div>
+            <div id="immich-albums-box" class="albums-box">
+              <p class="muted">Click "Load Immich albums" to browse and rename albums.</p>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: Failures & Duplicates -->
+        <section id="panel-failures" class="tab-panel">
+          <div class="panel-header">
+            <h1>Failures &amp; Duplicates</h1>
+            <p class="muted">Inspect unresolved failures grouped by error code, browse Immich SHA1 duplicates, export CSV reports, or retry only failed items.</p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="segmented" data-group="report-view">
+                <button type="button" class="seg active" data-value="failures">Unresolved Failures</button>
+                <button type="button" class="seg" data-value="duplicates">Immich Duplicates</button>
+              </div>
+              <div class="row-actions">
+                <select id="report-source" class="input-sm">
+                  <option value="">All sources</option>
+                  <option value="synology">Synology</option>
+                  <option value="takeout">Google Takeout</option>
+                </select>
+                <input id="report-search" type="search" class="input-sm" placeholder="Search filename / error…" />
+                <button id="btn-refresh-report" type="button" class="btn btn-blue btn-sm">Refresh</button>
+                <a id="btn-export-csv" href="/api/state/export.csv?kind=failures" class="btn btn-grey btn-sm">Export CSV</a>
+              </div>
+            </div>
+
+            <div id="failure-breakdown" class="chip-list"></div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead id="report-thead"></thead>
+                <tbody id="report-tbody"></tbody>
+              </table>
+            </div>
+            <div id="report-footer" class="muted" style="margin-top: 8px; font-size: 12px;"></div>
+          </div>
+        </section>
+      </div>
+
+      <!-- PINNED RUN BAR -->
+      <section class="run-bar">
+        <div class="run-kpis">
+          <div class="run-kpi"><span id="kpi-up" class="kpi-val c-green">0</span><span class="kpi-lbl">UPLOADED</span></div>
+          <div class="run-kpi"><span id="kpi-linked" class="kpi-val c-cyan">0</span><span class="kpi-lbl">LINKED</span></div>
+          <div class="run-kpi"><span id="kpi-dup" class="kpi-val c-blue">0</span><span class="kpi-lbl">DUPLICATE</span></div>
+          <div class="run-kpi"><span id="kpi-fail" class="kpi-val c-red">0</span><span class="kpi-lbl">FAILED</span></div>
+        </div>
+        <div class="run-meta">
+          <span id="run-status-line" class="muted">Idle</span>
+          <div class="run-controls">
+            <button id="btn-pause" type="button" class="btn btn-grey btn-sm" disabled>Pause</button>
+            <button id="btn-stop" type="button" class="btn btn-red btn-sm" disabled>Stop</button>
+          </div>
+        </div>
+        <div class="progress-track">
+          <div id="run-progress" class="progress-fill" style="width: 0%"></div>
+        </div>
+        <pre id="run-log" class="log-box" aria-live="polite"></pre>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL: Add / Edit User -->
+  <dialog id="dlg-user" class="modal">
+    <form id="user-form" method="dialog" class="modal-body">
+      <h3 id="dlg-user-title">Add user</h3>
+      <div class="field">
+        <label for="u-name">Display name</label>
+        <input id="u-name" type="text" required placeholder="e.g. jeffrey" />
+      </div>
+      <div class="field">
+        <label for="u-syno-user">Synology username (optional for Takeout-only)</label>
+        <input id="u-syno-user" type="text" placeholder="e.g. jeffrey" />
+      </div>
+      <div class="field">
+        <label for="u-syno-pass">Synology password <span id="u-pass-hint" class="muted"></span></label>
+        <input id="u-syno-pass" type="password" placeholder="Leave blank to keep existing" />
+      </div>
+      <div class="field">
+        <label for="u-immich-key">Immich API key <span id="u-key-hint" class="muted"></span></label>
+        <input id="u-immich-key" type="password" placeholder="Paste Immich API key" />
+      </div>
+      <div id="u-test-status" class="status-line"></div>
+      <div class="modal-actions">
+        <button id="btn-test-user" type="button" class="btn btn-blue">Test connection</button>
+        <span class="spacer"></span>
+        <button type="button" class="btn btn-grey" data-close>Cancel</button>
+        <button type="submit" class="btn btn-green">Save user</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: 2FA OTP Challenge -->
+  <dialog id="dlg-otp" class="modal">
+    <form id="otp-form" method="dialog" class="modal-body">
+      <h3>Two-Factor Verification (2FA)</h3>
+      <p id="otp-prompt-text" class="muted">Enter the 6-digit code from your authenticator app.</p>
+      <div class="field">
+        <input id="otp-code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="8" placeholder="123456" required autocomplete="one-time-code" />
+      </div>
+      <div class="modal-actions">
+        <button id="btn-otp-cancel" type="button" class="btn btn-grey">Cancel</button>
+        <button type="submit" class="btn btn-green">Verify</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: Folder / ZIP Browser -->
+  <dialog id="dlg-browse" class="modal modal-lg">
+    <div class="modal-body">
+      <h3>Select Folder</h3>
+      <div class="row-actions" style="margin-bottom: 8px;">
+        <button id="btn-browse-up" type="button" class="btn btn-grey btn-sm">↑ Up</button>
+        <code id="browse-current-path" class="path-pill"></code>
+        <span id="browse-free-space" class="muted"></span>
+      </div>
+      <div id="browse-list" class="browse-list"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-grey" data-close>Cancel</button>
+        <button id="btn-browse-choose" type="button" class="btn btn-green">Use this folder</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL: Stats / Doctor / NAS Users / Reset -->
+  <dialog id="dlg-info" class="modal modal-lg">
+    <div class="modal-body">
+      <h3 id="dlg-info-title">Info</h3>
+      <div id="dlg-info-content"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-grey" data-close>Close</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

@@ -60,6 +60,7 @@ def _default_migrate_args() -> argparse.Namespace:
         all_albums=False,
         yes=False,
         verbose=False,
+        retry_failed=False,
     )
 
 
@@ -74,20 +75,143 @@ def cmd_init(args) -> int:
     return cmd_migrate(_default_migrate_args())
 
 
-def cmd_gui(args) -> int:
-    """synmich gui — Launch the graphical (Tkinter) interface."""
+def cmd_web(args) -> int:
+    """synmich web — Launch the Synmich Web UI (browser / Docker)."""
     try:
-        from synmich.gui.app import run_gui
-    except Exception as e:  # noqa: BLE001  (missing customtkinter / Tkinter)
-        error(f"Could not start the GUI: {e}")
-        muted("  Install the GUI dependency: pip install customtkinter")
-        muted(
-            "  Tkinter itself may be missing — Fedora/Nobara: "
-            "sudo dnf install python3-tkinter ; "
-            "Debian/Ubuntu: sudo apt install python3-tk"
-        )
+        from synmich.web.server import run_web_server
+    except ImportError as e:
+        error(f"Could not start the Web UI: {e}")
+        muted('  Install the web dependencies: pip install -e ".[web]"')
         return 1
-    return run_gui()
+    return run_web_server(
+        host=getattr(args, "host", "127.0.0.1"),
+        port=int(getattr(args, "port", 8765)),
+        open_browser=not getattr(args, "no_browser", False),
+        password=getattr(args, "password", None),
+    )
+
+
+def cmd_gui(args) -> int:
+    """synmich gui — Launch the Web UI (or legacy Tkinter with --legacy-tk)."""
+    if getattr(args, "legacy_tk", False):
+        try:
+            from synmich.gui.app import run_gui
+        except Exception as e:  # noqa: BLE001
+            error(f"Could not start the legacy Tkinter GUI: {e}")
+            muted("  Install the legacy GUI dependency: pip install customtkinter")
+            return 1
+        return run_gui()
+    return cmd_web(args)
+
+
+def cmd_takeout(args) -> int:
+    """synmich takeout — Migrate Google Takeout ZIPs or folders to Immich."""
+    import time as _time
+    from synmich.sources.takeout import TakeoutMigrator
+
+    print_banner()
+    config = load_config()
+    if not config:
+        error("No config found. Run 'synmich init' or configure Immich in 'synmich web'.")
+        return 1
+
+    immich_url = (config.get("immich", {}).get("url") or "").strip()
+    if not immich_url:
+        error("immich.url is missing in config.")
+        return 1
+
+    users = config.get("users", [])
+    target_user = args.user
+    if not target_user:
+        if len(users) == 1:
+            target_user = users[0].get("name") or users[0].get("syno_username")
+        else:
+            error("Specify --user <name> when multiple users are configured.")
+            return 1
+
+    user_entry = next(
+        (
+            u for u in users
+            if (u.get("name") or u.get("syno_username")) == target_user
+        ),
+        None,
+    )
+    if not user_entry or not user_entry.get("immich_api_key"):
+        error(f"User '{target_user}' not found or missing immich_api_key.")
+        return 1
+
+    paths = [Path(p).expanduser() for p in args.paths]
+    missing = [str(p) for p in paths if not p.exists()]
+    if missing:
+        error(f"Path(s) not found: {', '.join(missing)}")
+        return 1
+
+    setup_logging(verbose=getattr(args, "verbose", False))
+    exec_cfg = config.get("execution", {})
+    workers = args.workers or int(exec_cfg.get("workers", 4))
+    immich = ImmichClient(
+        immich_url,
+        user_entry["immich_api_key"],
+        max_retries=int(exec_cfg.get("max_retries", 5)),
+        retry_backoff_s=int(exec_cfg.get("retry_backoff_seconds", 3)),
+    )
+    if not args.dry_run:
+        try:
+            me = immich.me()
+            success(f"Connected to Immich as {me.get('email') or target_user}")
+        except Exception as e:
+            error(f"Immich connection failed: {e}")
+            return 1
+
+    stats = MigrationStats()
+    stats.start_time = _time.time()
+    control = MigrationControl()
+    cp = Checkpoint(config=config)
+    try:
+        mig = TakeoutMigrator(
+            paths=paths,
+            user_name=target_user,
+            immich=immich,
+            checkpoint=cp,
+            stats=stats,
+            control=control,
+            workers=workers,
+            edited_mode=args.edited_mode,
+            include_trash=args.include_trash,
+            dry_run=args.dry_run,
+            retry_failed_only=args.retry_failed,
+        )
+        summary = mig.run()
+    finally:
+        cp.close()
+
+    console.print()
+    if args.dry_run:
+        console.print(Panel(
+            f"[bold]Archives scanned :[/] {summary.archives_scanned}\n"
+            f"[bold]Media items      :[/] {summary.total_media}\n"
+            f"[bold]Albums detected  :[/] {len(summary.albums)}\n"
+            f"[bold]Live Photos      :[/] {summary.live_photos_paired}\n"
+            f"[bold]Dates from JSON  :[/] {summary.dates_restored}\n"
+            f"[bold]GPS restored     :[/] {summary.gps_restored}\n"
+            f"[bold]Trash skipped    :[/] {summary.trashed_skipped}",
+            title="[bold magenta]🔎  GOOGLE TAKEOUT DRY RUN[/]",
+            border_style="magenta",
+            padding=(1, 3),
+        ))
+    else:
+        console.print(Panel(
+            f"[bold]Uploaded   :[/] [green]{stats.uploaded}[/]\n"
+            f"[bold]Duplicates :[/] {stats.duplicate}\n"
+            f"[bold]Skipped    :[/] {stats.skipped}\n"
+            f"[bold]Failed     :[/] " + (f"[red]{stats.failed}[/]" if stats.failed else "0") + "\n"
+            f"[bold]Albums     :[/] {stats.albums_done}",
+            title="[bold green]✅  GOOGLE TAKEOUT COMPLETE[/]" if not stats.failed else "[bold yellow]⚠  TAKEOUT COMPLETE (with failures)[/]",
+            border_style="green" if not stats.failed else "yellow",
+            padding=(1, 3),
+        ))
+    console.print()
+    return 0
 
 
 def cmd_config(args) -> int:
@@ -299,6 +423,7 @@ def cmd_migrate(args) -> int:
         stats=stats,
         control=control,
         dry_run=args.dry_run,
+        retry_failed_only=getattr(args, "retry_failed", False),
     )
 
     # If --no-tui or --dry-run: run without dashboard
@@ -610,11 +735,49 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     p_init.set_defaults(func=cmd_init)
 
-    # gui
+    # web
+    p_web = sub.add_parser(
+        "web", help="Launch the Web UI (Docker or local browser)"
+    )
+    p_web.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=8765, help="Bind port (default 8765)")
+    p_web.add_argument("--no-browser", action="store_true", help="Do not auto-open the browser")
+    p_web.add_argument("--password", default=None, help="Optional access password")
+    p_web.set_defaults(func=cmd_web)
+
+    # gui (alias to web in v3.0.0; --legacy-tk opens old CustomTkinter UI)
     p_gui = sub.add_parser(
-        "gui", help="Launch the graphical interface (Tkinter)"
+        "gui", help="Launch the graphical interface (Web UI)"
+    )
+    p_gui.add_argument("--host", default="127.0.0.1")
+    p_gui.add_argument("--port", type=int, default=8765)
+    p_gui.add_argument("--no-browser", action="store_true")
+    p_gui.add_argument("--password", default=None)
+    p_gui.add_argument(
+        "--legacy-tk",
+        action="store_true",
+        help="Launch the legacy CustomTkinter desktop UI",
     )
     p_gui.set_defaults(func=cmd_gui)
+
+    # takeout
+    p_tk = sub.add_parser(
+        "takeout", help="Import Google Takeout ZIP archives or folders into Immich"
+    )
+    p_tk.add_argument("paths", nargs="+", help="Path(s) to Takeout folder(s) or .zip file(s)")
+    p_tk.add_argument("--user", "-u", help="Target Immich user name from config")
+    p_tk.add_argument("--workers", type=int, help="Parallel upload workers")
+    p_tk.add_argument(
+        "--edited-mode",
+        choices=["both", "edited-only", "original-only"],
+        default="both",
+        help="How to handle Google Photos -edited variants",
+    )
+    p_tk.add_argument("--include-trash", action="store_true", help="Include Trash/Corbeille items")
+    p_tk.add_argument("--dry-run", action="store_true", help="Scan & preview without uploading")
+    p_tk.add_argument("--retry-failed", action="store_true", help="Retry only previously failed Takeout items")
+    p_tk.add_argument("-v", "--verbose", action="store_true")
+    p_tk.set_defaults(func=cmd_takeout)
 
     # config
     p_cfg = sub.add_parser(
@@ -674,6 +837,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Skip the confirmation screen and start migrating right away",
     )
     p_mig.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Retry only unresolved failed items recorded in the checkpoint",
+    )
+    p_mig.add_argument(
         "-v", "--verbose", action="store_true"
     )
     p_mig.set_defaults(func=cmd_migrate)
@@ -722,10 +890,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     # v1.1.0 commands
     p_doc = sub.add_parser("doctor", help="Run system diagnostic")
     p_doc.set_defaults(func=cmd_doctor)
-
-    p_st2 = sub.add_parser("stats2", help="Detailed Immich + checkpoint stats")
-    p_st2.add_argument("--json", action="store_true", help="JSON output")
-    p_st2.set_defaults(func=cmd_stats)
 
     add_checkpoints_subcommands(sub)
 

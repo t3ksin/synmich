@@ -83,7 +83,13 @@ def get_checkpoints_dir() -> Path:
 
 
 def get_checkpoint_path_for_config(config: Dict[str, Any]) -> Path:
-    """Return the checkpoint path for this config."""
+    """Return the SQLite checkpoint path for this config (v3.0.0)."""
+    h = _config_hash(config)
+    return get_checkpoints_dir() / f"{h}.sqlite3"
+
+
+def get_legacy_json_checkpoint_path_for_config(config: Dict[str, Any]) -> Path:
+    """Return the v2.x JSON checkpoint path for this config."""
     h = _config_hash(config)
     return get_checkpoints_dir() / f"{h}.json"
 
@@ -132,14 +138,42 @@ def update_index_for_config(config: Dict[str, Any]) -> None:
 
 def list_all_checkpoints() -> List[Dict[str, Any]]:
     """List all available checkpoints with their metadata."""
+    from synmich.core.state import MigrationState
+
     index = _load_index()
     out = []
     for h, meta in index.items():
-        path = get_checkpoints_dir() / f"{h}.json"
-        if path.exists():
-            # Read counters
+        sqlite_path = get_checkpoints_dir() / f"{h}.sqlite3"
+        json_path = get_checkpoints_dir() / f"{h}.json"
+        if sqlite_path.exists():
             try:
-                with open(path) as f:
+                st = MigrationState(sqlite_path)
+                summary = st.get_summary()
+                st.close()
+                counters = {
+                    "uploaded": summary["uploaded"],
+                    "duplicate": summary["duplicate"],
+                    "linked": summary["linked"],
+                    "failed": summary["unresolved_failed"],
+                }
+                albums_done = summary["albums_done"]
+            except Exception:
+                counters = {}
+                albums_done = 0
+            out.append({
+                "hash": h,
+                "path": str(sqlite_path),
+                "description": meta.get("description", "?"),
+                "synology_url": meta.get("synology_url", ""),
+                "immich_url": meta.get("immich_url", ""),
+                "users": meta.get("users", []),
+                "last_used": meta.get("last_used", "?"),
+                "counters": counters,
+                "albums_done": albums_done,
+            })
+        elif json_path.exists():
+            try:
+                with open(json_path) as f:
                     data = json.load(f)
                 counters = data.get("counters", {})
                 albums_done = len(data.get("albums_done", []))
@@ -148,7 +182,7 @@ def list_all_checkpoints() -> List[Dict[str, Any]]:
                 albums_done = 0
             out.append({
                 "hash": h,
-                "path": str(path),
+                "path": str(json_path),
                 "description": meta.get("description", "?"),
                 "synology_url": meta.get("synology_url", ""),
                 "immich_url": meta.get("immich_url", ""),
@@ -172,7 +206,12 @@ def delete_checkpoint(hash_or_prefix: str) -> bool:
         return False
 
     cp = matches[0]
-    Path(cp["path"]).unlink(missing_ok=True)
+    p = Path(cp["path"])
+    p.unlink(missing_ok=True)
+    for ext in ("-wal", "-shm"):
+        Path(str(p) + ext).unlink(missing_ok=True)
+    (get_checkpoints_dir() / f"{cp['hash']}.json").unlink(missing_ok=True)
+    (get_checkpoints_dir() / f"{cp['hash']}.sqlite3").unlink(missing_ok=True)
     # Remove from index
     index = _load_index()
     index.pop(cp["hash"], None)
@@ -238,7 +277,7 @@ def migrate_legacy_checkpoint(config: Dict[str, Any]) -> Optional[Path]:
 
 
 class Checkpoint:
-    """Atomic + thread-safe persistence, with config-aware paths."""
+    """SQLite-backed thread-safe checkpoint (v3.0.0) with v2 API compatibility."""
 
     def __init__(
         self,
@@ -247,80 +286,71 @@ class Checkpoint:
     ):
         """Init with an explicit path OR derived from the config.
 
-        If config is provided, use the path derived from the config hash.
-        If path is provided explicitly, use it as-is (legacy).
+        Automatically migrates any existing v2.x JSON checkpoint to SQLite.
         """
+        from synmich.core.state import MigrationState
+
+        legacy_json: Optional[Path] = None
         if config is not None:
-            # Try to migrate a legacy checkpoint if not done yet
             migrate_legacy_checkpoint(config)
             self.path = get_checkpoint_path_for_config(config)
-            # Update index for this config
+            legacy_json = get_legacy_json_checkpoint_path_for_config(config)
             update_index_for_config(config)
             self._config_hash = _config_hash(config)
         elif path is not None:
-            self.path = path
+            p = Path(path)
+            if p.suffix == ".sqlite3":
+                self.path = p
+                cand = p.with_suffix(".json")
+                if cand.exists():
+                    legacy_json = cand
+            else:
+                self.path = p.with_suffix(".sqlite3")
+                if p.exists():
+                    legacy_json = p
             self._config_hash = None
         else:
-            # Fallback legacy
             from synmich.config import get_checkpoint_file
-            self.path = get_checkpoint_file()
+            legacy_file = get_checkpoint_file()
+            self.path = legacy_file.with_suffix(".sqlite3")
+            if legacy_file.exists():
+                legacy_json = legacy_file
             self._config_hash = None
 
         self.lock = threading.Lock()
-        self.data: Dict[str, Any] = self._load()
+        self.state = MigrationState(self.path, legacy_json_path=legacy_json)
+        # Compatibility mirror for legacy callers/tests inspecting cp.data.
+        self.data: Dict[str, Any] = self._build_compat_data()
 
-    def _load(self) -> Dict[str, Any]:
-        if not self.path.exists():
-            return self._default()
-        try:
-            with open(self.path) as f:
-                d = json.load(f)
-            d.setdefault("syno_to_immich", {})
-            d.setdefault("albums_done", [])
-            d.setdefault("timeline_done", {})
-            d.setdefault("failed_items", {})
-            d.setdefault("counters", {})
-            d.setdefault("shared_space_done", False)
-            d["counters"].setdefault("uploaded", 0)
-            d["counters"].setdefault("duplicate", 0)
-            d["counters"].setdefault("linked", 0)
-            d["counters"].setdefault("failed", 0)
-            d["counters"].setdefault("skipped_already_done", 0)
-            return d
-        except Exception as e:
-            log.warning("Could not load checkpoint, using default: %s", e)
-            return self._default()
-
-    @staticmethod
-    def _default() -> Dict[str, Any]:
+    def _build_compat_data(self) -> Dict[str, Any]:
+        summary = self.state.get_summary()
         return {
             "syno_to_immich": {},
             "albums_done": [],
             "timeline_done": {},
-            "failed_items": {},
-            "shared_space_done": False,
+            "failed_items": self.state.unresolved_failed_by_user("synology"),
+            "shared_space_done": self.state.is_scope_done("shared_space", "default"),
             "counters": {
-                "uploaded": 0,
-                "duplicate": 0,
-                "linked": 0,
-                "failed": 0,
-                "skipped_already_done": 0,
+                "uploaded": summary["uploaded"],
+                "duplicate": summary["duplicate"],
+                "linked": summary["linked"],
+                "failed": summary["failed"],
+                "skipped_already_done": summary["skipped"],
             },
         }
 
-    def save(self) -> None:
-        """Atomic save."""
-        with self.lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, indent=2)
-            tmp.replace(self.path)
+    def close(self) -> None:
+        self.state.close()
 
-    # Existing API (v1.0.x compat)
-    def is_uploaded(self, user: str, syno_id: str) -> Optional[str]:
-        with self.lock:
-            return self.data.get("syno_to_immich", {}).get(user, {}).get(str(syno_id))
+    def save(self) -> None:
+        """No-op flush: SQLite commits atomically on each mutation."""
+        return None
+
+    # Existing API (v1/v2 compat + v3 enriched metadata)
+    def is_uploaded(
+        self, user: str, syno_id: str, source: str = "synology"
+    ) -> Optional[str]:
+        return self.state.get_migrated_id(user, str(syno_id), source=source)
 
     def _clear_failed_locked(self, user: str, syno_id: str) -> None:
         failed_user = self.data.get("failed_items", {}).get(user)
@@ -335,32 +365,51 @@ class Checkpoint:
         syno_id: str,
         immich_id: str,
         was_duplicate: bool = False,
+        *,
+        filename: str = "",
+        scope_key: str = "",
+        source: str = "synology",
     ) -> None:
-        """Record a syno_id -> immich_id mapping after a successful upload.
-
-        was_duplicate routes the count to the 'duplicate' counter instead of
-        'uploaded' (Immich reported the asset already existed). The Migrator
-        passes this flag; without accepting it, mark_uploaded raised TypeError
-        on every successful upload, which the parallel worker loop swallowed —
-        leaving albums marked done with 0 items recorded.
-        """
+        """Record a syno_id -> immich_id mapping after a successful upload."""
+        status = "duplicate" if was_duplicate else "uploaded"
+        self.state.record_migrated(
+            user,
+            str(syno_id),
+            immich_id,
+            status=status,
+            filename=filename,
+            scope_key=scope_key,
+            source=source,
+        )
         with self.lock:
             self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
                 str(syno_id)
             ] = immich_id
             self._clear_failed_locked(user, syno_id)
-            key = "duplicate" if was_duplicate else "uploaded"
-            self.data["counters"][key] = (
-                self.data["counters"].get(key, 0) + 1
+            self.data["counters"][status] = (
+                self.data["counters"].get(status, 0) + 1
             )
 
-    def mark_linked(self, user: str, syno_id: str, immich_id: str) -> None:
-        """External-library mode: record that this Synology photo was matched
-        to an existing Immich asset (no upload) and linked to the album.
-
-        Stores the syno_id -> immich_id mapping like a normal upload so resumes
-        skip it, but counts it under 'linked' rather than 'uploaded'.
-        """
+    def mark_linked(
+        self,
+        user: str,
+        syno_id: str,
+        immich_id: str,
+        *,
+        filename: str = "",
+        scope_key: str = "",
+        source: str = "synology",
+    ) -> None:
+        """External-library mode: record matched Immich asset without upload."""
+        self.state.record_migrated(
+            user,
+            str(syno_id),
+            immich_id,
+            status="linked",
+            filename=filename,
+            scope_key=scope_key,
+            source=source,
+        )
         with self.lock:
             self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
                 str(syno_id)
@@ -370,17 +419,46 @@ class Checkpoint:
                 self.data["counters"].get("linked", 0) + 1
             )
 
-    def mark_duplicate(self, user: str, syno_id: str, immich_id: str) -> None:
-        with self.lock:
-            self.data.setdefault("syno_to_immich", {}).setdefault(user, {})[
-                str(syno_id)
-            ] = immich_id
-            self._clear_failed_locked(user, syno_id)
-            self.data["counters"]["duplicate"] = (
-                self.data["counters"].get("duplicate", 0) + 1
-            )
+    def mark_duplicate(
+        self,
+        user: str,
+        syno_id: str,
+        immich_id: str,
+        *,
+        filename: str = "",
+        scope_key: str = "",
+        source: str = "synology",
+    ) -> None:
+        self.mark_uploaded(
+            user,
+            syno_id,
+            immich_id,
+            was_duplicate=True,
+            filename=filename,
+            scope_key=scope_key,
+            source=source,
+        )
 
-    def mark_failed(self, user: str, syno_id: str, error: str = "") -> None:
+    def mark_failed(
+        self,
+        user: str,
+        syno_id: str,
+        error: str = "",
+        *,
+        filename: str = "",
+        scope_key: str = "",
+        error_code: str = "",
+        source: str = "synology",
+    ) -> None:
+        self.state.record_failed(
+            user,
+            str(syno_id),
+            error,
+            filename=filename,
+            scope_key=scope_key,
+            error_code=error_code,
+            source=source,
+        )
         with self.lock:
             self.data.setdefault("failed_items", {}).setdefault(user, {})[
                 str(syno_id)
@@ -391,30 +469,27 @@ class Checkpoint:
 
     def unresolved_failed_items(self) -> Dict[str, Dict[str, str]]:
         """Return failed items per user that have not since been migrated."""
-        out: Dict[str, Dict[str, str]] = {}
+        out = self.state.unresolved_failed_by_user()
         with self.lock:
             for user, failed in self.data.get("failed_items", {}).items():
                 completed = self.data.get("syno_to_immich", {}).get(user, {})
-                pending = {
-                    item_id: err
-                    for item_id, err in failed.items()
-                    if item_id not in completed
-                }
-                if pending:
-                    out[user] = pending
+                for item_id, err in failed.items():
+                    if item_id not in completed:
+                        out.setdefault(user, {}).setdefault(item_id, err)
         return out
 
     def has_failed_items(
         self,
         syno_ids: Optional[List[str]] = None,
         user: Optional[str] = None,
+        source: Optional[str] = None,
+        scope_key: Optional[str] = None,
     ) -> bool:
-        """Whether unresolved failures exist, optionally restricted to a user or ids.
-
-        Older versions marked albums, timelines, and Shared Space complete even
-        when some items failed. Ignore stale failure records for items since
-        migrated successfully.
-        """
+        """Whether unresolved failures exist, optionally restricted by user/ids/scope."""
+        if self.state.has_failed_items(
+            item_ids=syno_ids, user=user, source=source, scope_key=scope_key
+        ):
+            return True
         wanted = set(syno_ids) if syno_ids is not None else None
         with self.lock:
             failed_by_user = self.data.get("failed_items", {})
@@ -429,45 +504,47 @@ class Checkpoint:
                     return True
         return False
 
+    def failed_item_ids(
+        self,
+        *,
+        source: str = "synology",
+        user: Optional[str] = None,
+        scope_key: Optional[str] = None,
+    ):
+        return self.state.failed_item_ids(
+            source=source, user=user, scope_key=scope_key
+        )
+
     def is_album_done(self, passphrase: str) -> bool:
-        with self.lock:
-            return passphrase in self.data.get("albums_done", [])
+        return self.state.is_scope_done("album", passphrase)
 
     def mark_album_done(self, passphrase: str) -> None:
-        with self.lock:
-            done = self.data.setdefault("albums_done", [])
-            if passphrase not in done:
-                done.append(passphrase)
+        self.state.mark_scope_done("album", passphrase)
 
     def is_timeline_done(self, user: str) -> bool:
         """Check if the timeline has been fully processed for this user."""
-        with self.lock:
-            return self.data.get("timeline_done", {}).get(user, False) is True
+        return self.state.is_scope_done("timeline", user)
 
     def mark_timeline_done(self, user: str) -> None:
         """Mark the timeline as fully processed for this user."""
-        with self.lock:
-            self.data.setdefault("timeline_done", {})[user] = True
+        self.state.mark_scope_done("timeline", user)
 
     def clear_timeline_done(self, user: str) -> None:
         """Mark a user's timeline incomplete so failed items are retried."""
-        with self.lock:
-            self.data.setdefault("timeline_done", {})[user] = False
+        self.state.clear_scope_done("timeline", user)
 
     def is_shared_space_done(self) -> bool:
-        with self.lock:
-            return self.data.get("shared_space_done", False) is True
+        return self.state.is_scope_done("shared_space", "default")
 
     def mark_shared_space_done(self) -> None:
-        with self.lock:
-            self.data["shared_space_done"] = True
+        self.state.mark_scope_done("shared_space", "default")
 
     def clear_shared_space_done(self) -> None:
-        with self.lock:
-            self.data["shared_space_done"] = False
+        self.state.clear_scope_done("shared_space", "default")
 
     def mark_skipped_already_done(self) -> None:
         """Increment the counter of skipped items (already migrated)."""
+        self.state.bump_skipped(1)
         with self.lock:
             self.data["counters"]["skipped_already_done"] = (
                 self.data["counters"].get("skipped_already_done", 0) + 1
@@ -475,31 +552,13 @@ class Checkpoint:
 
     def get_summary(self) -> Dict[str, Any]:
         """Return a summary for display."""
-        counters = self.data.get("counters", {})
-        return {
-            "uploaded": counters.get("uploaded", 0),
-            "duplicate": counters.get("duplicate", 0),
-            "linked": counters.get("linked", 0),
-            "failed": counters.get("failed", 0),
-            "skipped": counters.get("skipped_already_done", 0),
-            "albums_done": len(self.data.get("albums_done", [])),
-            "users": list(self.data.get("syno_to_immich", {}).keys()),
-            "items_per_user": {
-                u: len(m)
-                for u, m in self.data.get("syno_to_immich", {}).items()
-            },
-        }
-
+        return self.state.get_summary()
 
     def reset(self) -> None:
         """Reset the checkpoint to empty state."""
+        self.state.reset()
         with self.lock:
-            self.data = self._default()
-        # save() re-acquires self.lock; calling it while still holding the
-        # lock deadlocks (threading.Lock is non-reentrant) and hangs
-        # `synmich migrate --reset`. reset() runs single-threaded at startup,
-        # so saving just after releasing the lock is safe.
-        self.save()
+            self.data = self._build_compat_data()
 
 
 def detect_config_mismatch(
@@ -525,13 +584,19 @@ def detect_config_mismatch(
         return None
 
     try:
-        with open(checkpoint_path) as f:
-            cp_data = json.load(f)
+        if checkpoint_path.suffix == ".sqlite3":
+            from synmich.core.state import MigrationState
+            st = MigrationState(checkpoint_path)
+            cp_users = set(st.get_summary().get("users", []))
+            st.close()
+        else:
+            with open(checkpoint_path) as f:
+                cp_data = json.load(f)
+            cp_users = set(cp_data.get("syno_to_immich", {}).keys())
     except Exception:
         return None
 
     config_users = set(u.get("name", "") for u in config.get("users", []))
-    cp_users = set(cp_data.get("syno_to_immich", {}).keys())
 
     extra_in_cp = cp_users - config_users
     if extra_in_cp:

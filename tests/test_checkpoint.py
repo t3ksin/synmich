@@ -40,7 +40,7 @@ def test_checkpoint_path_uses_hash(tmp_path, monkeypatch):
     }
     path = get_checkpoint_path_for_config(cfg)
     assert path.parent.name == "checkpoints"
-    assert path.suffix == ".json"
+    assert path.suffix == ".sqlite3"
     assert _config_hash(cfg) in path.name
 
 

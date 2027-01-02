@@ -24,7 +24,19 @@ def _pick_port(preferred: int = 8765) -> int:
     return preferred
 
 
+def _configure_utf8_stdio() -> None:
+    """Avoid cp1252 UnicodeEncodeError on Windows legacy consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    _configure_utf8_stdio()
     args = sys.argv[1:] if argv is None else list(argv)
     if not args:
         from synmich.web.server import run_web_server

@@ -21,7 +21,7 @@ jobs:
           - os: windows-latest
             artifact: synmich-windows-x64
             archive: zip
-          - os: ubuntu-24.04
+          - os: ubuntu-22.04
             artifact: synmich-linux-x64
             archive: tar.gz
 

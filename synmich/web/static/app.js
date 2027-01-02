@@ -707,13 +707,27 @@ $("#btn-otp-cancel").addEventListener("click", async () => {
 });
 
 // ------------------------------------------------------------------ Folder browser
-async function loadBrowse(path) {
-  const data = await api(`/api/fs/browse?path=${encodeURIComponent(path || "")}`);
+async function loadBrowse(path, context = "") {
+  const qs = new URLSearchParams();
+  if (path) qs.set("path", path);
+  if (context) qs.set("context", context);
+  const data = await api(`/api/fs/browse?${qs.toString()}`);
   state.browsePath = data.path;
   $("#browse-current-path").textContent = data.path;
   $("#browse-free-space").textContent = data.free_gb != null ? `${data.free_gb} GB free` : "";
   $("#btn-browse-up").disabled = !data.parent;
   $("#btn-browse-up").onclick = () => data.parent && loadBrowse(data.parent);
+
+  const rootsEl = $("#browse-roots");
+  rootsEl.replaceChildren();
+  for (const r of data.roots || []) {
+    rootsEl.appendChild(el("button", {
+      type: "button",
+      class: `chip ${data.path === r.path ? "active" : ""}`,
+      text: r.name,
+      onclick: () => loadBrowse(r.path),
+    }));
+  }
 
   const list = $("#browse-list");
   list.replaceChildren();
@@ -734,9 +748,9 @@ async function loadBrowse(path) {
   }
 }
 
-function openBrowse(initialPath, onChoose) {
+function openBrowse(initialPath, context, onChoose) {
   state.browseCallback = onChoose;
-  loadBrowse(initialPath);
+  loadBrowse(initialPath, context);
   $("#dlg-browse").showModal();
 }
 
@@ -746,10 +760,10 @@ $("#btn-browse-choose").addEventListener("click", () => {
 });
 
 $("#btn-browse-takeout").addEventListener("click", () => {
-  openBrowse($("#takeout-path").value.trim(), (p) => { $("#takeout-path").value = p; });
+  openBrowse($("#takeout-path").value.trim(), "takeout", (p) => { $("#takeout-path").value = p; });
 });
 $("#btn-browse-backup").addEventListener("click", () => {
-  openBrowse($("#backup-dest").value.trim(), (p, free) => {
+  openBrowse($("#backup-dest").value.trim(), "backup", (p, free) => {
     $("#backup-dest").value = p;
     $("#backup-space").textContent = free ? `Free space: ${free}` : "";
   });
@@ -868,10 +882,22 @@ $("#auth-form").addEventListener("submit", async (e) => {
   }
 });
 
+$("#btn-quit-server").addEventListener("click", async () => {
+  if (!window.confirm("Stop the local Synmich server?")) return;
+  try {
+    await api("/api/server/shutdown", { method: "POST" });
+  } catch {
+    // connection may close while shutting down
+  }
+  $("#run-status-line").textContent = "Synmich server stopped. You can close this browser tab.";
+  if (state.sse) state.sse.close();
+});
+
 // ------------------------------------------------------------------ bootstrap
 async function boot() {
   const health = await api("/api/health");
   $("#app-version").textContent = health.version || "3.0.0";
+  $("#btn-quit-server").classList.toggle("hidden", !health.allow_shutdown);
   const auth = await api("/api/auth/status");
   if (auth.auth_required && !auth.authenticated) {
     $("#auth-gate").classList.remove("hidden");

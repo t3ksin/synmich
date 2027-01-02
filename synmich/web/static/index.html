@@ -74,6 +74,7 @@
       <div class="sidebar-footer">
         <button id="btn-open-stats" type="button" class="btn btn-grey">Stats</button>
         <button id="btn-open-doctor" type="button" class="btn btn-grey">Doctor</button>
+        <button id="btn-quit-server" type="button" class="btn btn-red hidden" style="grid-column: 1 / -1;">Quit Synmich</button>
       </div>
     </aside>
 
@@ -402,6 +403,7 @@
   <dialog id="dlg-browse" class="modal modal-lg">
     <div class="modal-body">
       <h3>Select Folder</h3>
+      <div id="browse-roots" class="chip-list"></div>
       <div class="row-actions" style="margin-bottom: 8px;">
         <button id="btn-browse-up" type="button" class="btn btn-grey btn-sm">↑ Up</button>
         <code id="browse-current-path" class="path-pill"></code>

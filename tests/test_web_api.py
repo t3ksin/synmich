@@ -123,6 +123,10 @@ def test_takeout_scan_and_fs_browse_endpoints(monkeypatch, tmp_path):
     br = client.get("/api/fs/browse", params={"path": str(tmp_path)})
     assert br.status_code == 200
     assert any(z["name"] == "takeout-001.zip" for z in br.json()["zips"])
+    assert len(br.json()["roots"]) >= 1
+
+    # Shutdown endpoint is blocked unless explicitly enabled for local desktop mode.
+    assert client.post("/api/server/shutdown").status_code == 403
 
     scan = client.post("/api/takeout/scan", json={"paths": [str(tmp_path)]})
     assert scan.status_code == 200

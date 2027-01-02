@@ -11,7 +11,11 @@ import logging
 import os
 import secrets
 import shutil
+import signal
+import string
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -172,6 +176,7 @@ def create_app(
     *,
     require_auth: bool = False,
     password: Optional[str] = None,
+    allow_shutdown: bool = False,
 ) -> FastAPI:
     setup_logging()
     app = FastAPI(title="Synmich", version=__version__)
@@ -223,7 +228,28 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "auth_required": auth_enabled,
+            "allow_shutdown": allow_shutdown,
         }
+
+    @app.post("/api/server/shutdown")
+    def api_server_shutdown():
+        if not allow_shutdown:
+            raise HTTPException(
+                status_code=403,
+                detail="Shutdown is only available in local desktop mode.",
+            )
+        if jobs.is_running():
+            jobs.stop()
+
+        def _stop_soon():
+            time.sleep(0.35)
+            try:
+                os.kill(os.getpid(), signal.SIGINT)
+            except Exception:  # noqa: BLE001
+                os._exit(0)
+
+        threading.Thread(target=_stop_soon, daemon=True).start()
+        return {"ok": True}
 
     @app.get("/api/auth/status")
     def api_auth_status(request: Request):
@@ -656,8 +682,32 @@ def create_app(
         return await asyncio.to_thread(_do)
 
     @app.get("/api/fs/browse")
-    def api_fs_browse(path: str = ""):
-        target = Path(path).expanduser() if path.strip() else Path.home()
+    def api_fs_browse(path: str = "", context: str = ""):
+        roots: List[Dict[str, str]] = []
+        if os.name == "nt":
+            for letter in string.ascii_uppercase:
+                drive = Path(f"{letter}:\\")
+                if drive.exists():
+                    roots.append({"name": f"{letter}:\\", "path": str(drive)})
+        else:
+            for label, cand in (
+                ("Home", Path.home()),
+                ("/takeout", Path("/takeout")),
+                ("/data", Path("/data")),
+                ("/", Path("/")),
+            ):
+                if cand.exists() and cand.is_dir():
+                    roots.append({"name": label, "path": str(cand.resolve())})
+
+        if path.strip():
+            target = Path(path).expanduser()
+        elif context == "takeout" and Path("/takeout").is_dir():
+            target = Path("/takeout")
+        elif context == "backup" and Path("/data").is_dir():
+            target = Path("/data")
+        else:
+            target = Path.home()
+
         if not target.exists():
             target = Path.home()
         if target.is_file():
@@ -692,6 +742,7 @@ def create_app(
             "path": str(target),
             "parent": parent,
             "free_gb": free_gb,
+            "roots": roots,
             "dirs": dirs[:200],
             "zips": zips[:200],
         }
@@ -817,8 +868,13 @@ def run_web_server(
     import webbrowser
     import uvicorn
 
-    require_auth = bool(password or os.environ.get("SYNMICH_PASSWORD") or host not in ("127.0.0.1", "localhost"))
-    app = create_app(require_auth=require_auth, password=password)
+    is_local = host in ("127.0.0.1", "localhost")
+    require_auth = bool(password or os.environ.get("SYNMICH_PASSWORD") or not is_local)
+    app = create_app(
+        require_auth=require_auth,
+        password=password,
+        allow_shutdown=is_local,
+    )
 
     url = f"http://{'127.0.0.1' if host == '0.0.0.0' else host}:{port}"
     print(f"Synmich v{__version__} Web UI listening on {url}", flush=True)

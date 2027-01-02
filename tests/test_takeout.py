@@ -361,3 +361,27 @@ def test_takeout_end_to_end_over_real_http_immich_mock(tmp_path):
         server.shutdown()
         server.server_close()
         t.join(timeout=2)
+
+
+def test_safari_extracted_takeout_2_3_and_nbsp_google_photos(tmp_path):
+    """macOS Safari auto-extracts split zips into Takeout/, Takeout-2/, Takeout-3/
+    and French exports use U+00A0 non-breaking space in 'Google\\xa0Photos'."""
+    t1 = tmp_path / "Takeout" / "Google\xa0Photos" / "Summer 2019"
+    t2 = tmp_path / "Takeout-2" / "Google\xa0Photos" / "Summer 2019"
+    t1.mkdir(parents=True)
+    t2.mkdir(parents=True)
+
+    # Media in Takeout/, sidecar JSON in Takeout-2/
+    (t1 / "IMG_1000.HEIC").write_bytes(b"\x00\x00\x00\x18ftypheic")
+    (t2 / "IMG_1000.HEIC.supplemental-metadata.json").write_text(
+        json.dumps({"photoTakenTime": {"timestamp": "1565000000"}}),
+        encoding="utf-8",
+    )
+    (t2 / "IMG_1000.MP4").write_bytes(b"\x00\x00\x00\x18ftypqt  ")
+
+    # Scanning the single parent directory merges Takeout + Takeout-2 cleanly!
+    summary = scan_takeout([tmp_path])
+    assert summary.total_media == 1
+    assert summary.live_photos_paired == 1
+    assert summary.json_matched == 1
+    assert summary.albums == {"Summer 2019": 1}

@@ -173,17 +173,25 @@ class TakeoutScanSummary:
         }
 
 
+_TAKEOUT_ROOT_RE = re.compile(r"^takeout(?:[-_\s]\d+)?$", re.IGNORECASE)
+
+
 def _nfc(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def _clean_space(text: str) -> str:
+    return re.sub(r"\s+", " ", _nfc(text)).strip()
+
+
 def _normalize_member_path(raw: str) -> str:
     p = _nfc(raw).replace("\\", "/").lstrip("/")
-    # Strip leading "Takeout/Google Photos/" (or localized equivalent) when present.
+    # Strip leading "Takeout[-N]/Google Photos/" (including French non-breaking
+    # space `Google\xa0Photos` and macOS Safari auto-extracted `Takeout-2`, `Takeout-3`).
     parts = [seg for seg in p.split("/") if seg and seg != "."]
-    if parts and parts[0].lower() == "takeout":
+    if parts and _TAKEOUT_ROOT_RE.match(_clean_space(parts[0])):
         parts = parts[1:]
-    if parts and parts[0].lower() in ("google photos", "google fotos", "google photo"):
+    if parts and _clean_space(parts[0]).lower() in ("google photos", "google fotos", "google photo"):
         parts = parts[1:]
     return "/".join(parts)
 
@@ -192,14 +200,14 @@ def _folder_classification(folder_name: str) -> Tuple[str, Optional[str]]:
     """Classify a Takeout subfolder as ('trash'|'archive'|'year'|'album'|'root', album_name)."""
     if not folder_name:
         return "root", None
-    low = folder_name.strip().lower()
+    low = _clean_space(folder_name).lower()
     if low in _TRASH_FOLDERS:
         return "trash", None
     if low in _ARCHIVE_FOLDERS:
         return "archive", None
     if low in _SYSTEM_FOLDERS or _YEAR_FOLDER_RE.match(low):
         return "year", None
-    return "album", folder_name.strip()
+    return "album", _nfc(folder_name).strip()
 
 
 def _parse_sidecar_json(raw_bytes: bytes) -> TakeoutMetadata:
